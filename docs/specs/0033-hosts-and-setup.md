@@ -283,6 +283,10 @@ The address is a host name or an IP address, checked as the wizard checks it
 today. A host id follows the hardware profile id rules from spec 0027: it
 starts with a letter or digit and uses only letters, digits, `-`, `_` and
 `.`. `local` is reserved. Two hosts cannot have the same address.
+`localhost` is the address of `local`. Another host can have a loopback
+address such as `127.0.0.1` or `[::1]`, for an SSH tunnel to another machine,
+and `host setup` warns that the address is this machine and that the host
+keeps its own devices, apart from `local`.
 
 ```yaml
 # hosts/lab.yaml: hardware not known yet
@@ -1251,7 +1255,7 @@ host; and the acceptance tests `edit_shared_profile_new_profile_for_one_host`,
 - `src/main.rs` (`Commands`)
 - `src/commands/shared/remediation.rs`
 
-**Status** — `[ ]` not started
+**Status** — `[x]` done
 
 ---
 
