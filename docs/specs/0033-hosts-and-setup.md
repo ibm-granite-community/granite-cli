@@ -738,14 +738,19 @@ A provider file that still has `hardware:` does not load:
   notes: https://github.com/ibm-granite-community/granite-cli/releases/tag/v0.N
 ```
 
-The script is kept in `scripts/` and linked from the release notes. For each
-hardware profile other than `local` that a provider links to, it writes a
-host with the same id, that profile as its one device, and the address from
-those providers' base URLs, and it rewrites each provider's `hardware:` as
-`host:`. Providers linked to the same hardware profile at different
-addresses get one host per address (`pgx`, `pgx-2`). `local` and
-`unspecified` map to themselves. It prints what it wrote, and changes
-nothing when run a second time.
+The script is kept in `scripts/`, attached to every release so that a user
+without a checkout can download it, and linked from the release notes. The
+error also gives the commands that download and run it on the configuration
+directory. For each hardware profile other than `local` that a provider
+links to, it writes a host with the same id, that profile as its one device,
+and the address from those providers' base URLs, and it rewrites each
+provider's `hardware:` as `host:`. Providers linked to the same hardware
+profile at different addresses get one host per address (`pgx`, `pgx-2`).
+`local` and `unspecified` map to themselves, and so does a provider whose
+base URL is on this machine (`localhost`, `127.x.x.x`, `[::1]`) or that has
+none: its profile is kept but no longer linked. A provider whose base URL
+cannot be read is left as it is and reported. It prints what it wrote, and
+changes nothing when run a second time.
 
 ### Data model
 
@@ -1124,7 +1129,7 @@ nothing on a second run. The script's test runs it on a fixture directory.
 - `src/context.rs` (`hardware_profile`, `ensure_local_hardware`)
 - `docs/data-model.md`
 
-**Status** — `[ ]` not started
+**Status** — `[x]` done
 
 ---
 

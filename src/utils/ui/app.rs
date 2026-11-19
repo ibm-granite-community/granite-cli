@@ -3075,7 +3075,7 @@ mod tests {
                 provider_id: "ollama".to_string(),
                 provider_type: "ollama".to_string(),
                 config: serde_json::json!({}),
-                hardware: Default::default(),
+                host: Default::default(),
             },
         );
         let mut a = App::new(crate::AppContext::new(
@@ -3705,7 +3705,7 @@ mod tests {
         cfg.insert_provider(
             "my-ollama",
             crate::config::ProviderConfig {
-                hardware: Default::default(),
+                host: Default::default(),
                 provider_id: "my-ollama".to_string(),
                 provider_type: "ollama".to_string(),
                 config: serde_json::json!({}),
@@ -6015,7 +6015,7 @@ mod tests {
                 provider_id: "ollama".to_string(),
                 provider_type: "ollama".to_string(),
                 config: serde_json::json!({}),
-                hardware: Default::default(),
+                host: Default::default(),
             },
         );
         App::new(crate::AppContext::new(
