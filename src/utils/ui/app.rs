@@ -1940,13 +1940,14 @@ impl App {
                 let (title, headers, widths): (&str, Vec<&str>, Vec<Constraint>) = if configured {
                     (
                         " Hardware [configured] ",
-                        vec!["ID", "TYPE", "MEMORY", "PROVIDERS", "NOTES"],
+                        vec!["ID", "TYPE", "MEMORY", "HOSTS", "PROVIDERS", "NOTES"],
                         vec![
+                            Constraint::Percentage(14),
+                            Constraint::Percentage(14),
                             Constraint::Percentage(16),
-                            Constraint::Percentage(18),
-                            Constraint::Percentage(18),
-                            Constraint::Percentage(24),
-                            Constraint::Percentage(24),
+                            Constraint::Percentage(14),
+                            Constraint::Percentage(20),
+                            Constraint::Percentage(22),
                         ],
                     )
                 } else {
@@ -6159,7 +6160,7 @@ mod tests {
 
         let rows = app.hardware_rows();
         assert_eq!(rows[0][0], "local");
-        assert_eq!(rows[0][4], "auto; detected system 64.0 GB (not used)");
+        assert_eq!(rows[0][5], "auto; detected system 64.0 GB (not used)");
     }
 
     #[test]
