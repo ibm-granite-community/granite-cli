@@ -20,6 +20,9 @@ jobs:
       - name: Cache cargo build artifacts
         uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
 
+      - name: Lint shell scripts
+        run: shellcheck -x $(find tests/e2e -name '*.sh') scripts/convert-0027-hosts.sh
+
       - name: Check capability table is up to date
         run: bash scripts/update-capability-table.sh --check
 
