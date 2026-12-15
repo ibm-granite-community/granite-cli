@@ -153,7 +153,7 @@ find_variants() {
     if [ "$http_code" = "200" ]; then
         # Fetch GGUF files
         gguf_files=$($SCRIPT_DIR/utils/hf-curl.sh "${HF_API}/models/${gguf_repo}/tree/main" 2>/dev/null | \
-            jq -c '[.[] | select(.type == "file" and (.path | endswith(".gguf")))]' 2>/dev/null || echo "[]")
+            jq -c '[.[] | select(.type == "file" and (.path | endswith(".gguf")) and (.path | test("mmproj"; "i") | not))]' 2>/dev/null || echo "[]")
 
         # Process each GGUF file
         if [ "$gguf_files" != "[]" ]; then
