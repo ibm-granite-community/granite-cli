@@ -14,6 +14,41 @@ if [ ! -f "$COLLECTIONS_FILE" ]; then
     exit 1
 fi
 
+# Attempts to derive a sliding-window size from the repo's in-tree
+# `configuration_*.py` when `config.json` carries no explicit window field
+# (e.g. vision-r2 models that rely on the Python class default). Returns
+# the first integer found for `local_attention`/`sliding_window`/`window_size`
+# in that file, or fails silently so the caller can fall through.
+fetch_window_from_python_config() {
+    local repo="$1"
+    local original_config="$2"
+    local py_module
+    py_module=$(echo "$original_config" | jq -r '.auto_map.AutoConfig // empty' | cut -d. -f1)
+    if [ -z "$py_module" ] || [ "$py_module" = "null" ]; then
+        return 1
+    fi
+    local py_url="https://huggingface.co/${repo}/raw/main/${py_module}.py"
+    local py_content
+    py_content=$("$SCRIPT_DIR/utils/hf-curl.sh" "$py_url" 2>/dev/null || echo "")
+    if [ -z "$py_content" ] || [ "$py_content" = "Entry not found" ]; then
+        return 1
+    fi
+    # Look for assignments/defaults like `local_attention = 128` or
+    # `local_attention: int = 128` (ModernBert default). Use the first hit.
+    local fallback=""
+    fallback=$(echo "$py_content" | grep -E 'local_attention' | grep -oE '[0-9]{2,5}' | head -n1 || true)
+    if [ -n "$fallback" ]; then
+        echo "$fallback"
+        return 0
+    fi
+    fallback=$(echo "$py_content" | grep -E 'sliding_window|window_size' | grep -oE '[0-9]{2,5}' | head -n1 || true)
+    if [ -n "$fallback" ]; then
+        echo "$fallback"
+        return 0
+    fi
+    return 1
+}
+
 # Check for JSON tool (jq or python)
 if ! command -v jq &> /dev/null; then
     if ! command -v python3 &> /dev/null && ! command -v python &> /dev/null; then
@@ -33,7 +68,9 @@ REQUEST_DELAY="${HF_REQUEST_DELAY:-1}"
 # drift) here so the Rust side only ever sees the generic LayerKind shape.
 extract_architecture() {
     local repo="$1"
+    local original_config="$2"
     local config="$2"
+    local fallback=""
 
     # Vision-language models nest the actual language-backbone shape under
     # text_config instead of the top level. Fall back to it whenever it's
@@ -79,19 +116,76 @@ extract_architecture() {
     mamba_d_conv=$(echo "$config" | jq -r '.mamba_d_conv // empty')
     mamba_d_state=$(echo "$config" | jq -r '.mamba_d_state // empty')
     mamba_n_groups=$(echo "$config" | jq -r '.mamba_n_groups // empty')
-    sliding_window=$(echo "$config" | jq -r '.sliding_window // empty')
-
-    # Group the raw layer_types list (if present) into per-kind counts. Two
-    # vocabularies are known in the wild: "mamba"/"attention" (hybrid models)
-    # and "full_attention"/"sliding_attention" (SWA models). Absent
-    # layer_types means a plain dense model -- one full_attention entry
-    # covering every layer.
-    local layer_types_raw
+    local layer_types_raw global_attn_every_n_layers
     layer_types_raw=$(echo "$config" | jq -c '.layer_types // null')
+    global_attn_every_n_layers=$(echo "$config" | jq -r '.global_attn_every_n_layers // empty')
+    # Sliding-window size is named differently across families: ModernBert
+    # (and ModernVBert/VLoOM derivatives like granite-embedding-748m-vision-r2)
+    # store it as `local_attention` with the full window, while Mistral-like
+    # configs use `sliding_window` and a few older checkpoints use
+    # `window_size`/`attention_window_size`. Try the known keys in order so
+    # models that only set one of them (or that rely on the in-repo
+    # `configuration_*.py` default) still emit a valid `architecture.window`.
+    sliding_window=$(echo "$config" | jq -r '
+        .sliding_window
+        // .local_attention
+        // .window_size
+        // .attention_window_size
+        // .sliding_window_size
+        // .local_window_size
+        // empty')
+    # If config.json carries no window field at all, fall back to the
+    # in-repo modeling code (e.g. ModernVBertGraniteNaflexQformerConfig
+    # defaulting to local_attention=128). This handles checkpoints like
+    # granite-embedding-748m-vision-r2 whose config.json omits `window`
+    # entirely but ships a configuration_*.py with the default.
+    if [ -z "$sliding_window" ]; then
+        if fallback=$(fetch_window_from_python_config "$repo" "$original_config"); then
+            sliding_window="$fallback"
+            echo "  WARNING: $repo: no window in config.json; using fallback from in-repo configuration_*.py window=${sliding_window}" >&2
+        elif [ -n "$global_attn_every_n_layers" ] || echo "$config" | jq -e 'has("local_attention")' >/dev/null 2>&1; then
+            # Generic ModernBert fallback — transformers' ModernBertConfig
+            # defaults to local_attention=128 when not overridden.
+            if [ "$layer_types_raw" != "null" ] && echo "$layer_types_raw" | grep -q "sliding_attention"; then
+                sliding_window=128
+                echo "  WARNING: $repo: sliding_attention without window; falling back to ModernBert default local_attention=128" >&2
+            elif [ "$layer_types_raw" = "null" ] && [ -n "$global_attn_every_n_layers" ]; then
+                sliding_window=128
+                echo "  WARNING: $repo: derived sliding_attention without window; falling back to ModernBert default local_attention=128" >&2
+            fi
+        fi
+    fi
 
     local layer_types_json
     if [ "$layer_types_raw" == "null" ]; then
-        layer_types_json=$(jq -n --argjson count "$num_hidden_layers" '[{kind: "full_attention", count: $count}]')
+        if [ -n "$global_attn_every_n_layers" ] && [ "$global_attn_every_n_layers" != "null" ]; then
+            # ModernBert-family configs may omit `layer_types` entirely and
+            # rely on `configuration_*.py:ModernBertConfig.__post_init__`
+            # to derive it from `global_attn_every_n_layers`. Replicate that
+            # fallback here so `granite-embedding-*` models that only carry
+            # `local_attention`/`global_attn_every_n_layers` still get a
+            # faithful `full_attention`+`sliding_attention` split instead of
+            # being collapsed to all-`full_attention`.
+            layer_types_json=$(echo "$config" | jq -c --argjson n "$global_attn_every_n_layers" --argjson total "$num_hidden_layers" '
+                [range($total) | if (. % $n) == 0 then "full_attention" else "sliding_attention" end]
+                | group_by(.)
+                | map({kind: .[0], count: length})
+            ')
+            layer_types_json=$(echo "$layer_types_json" | jq -c \
+                --argjson window "${sliding_window:-null}" \
+                --argjson d_conv "${mamba_d_conv:-null}" \
+                --argjson d_state "${mamba_d_state:-null}" \
+                --argjson d_inner "${d_inner:-null}" \
+                --argjson n_groups "${mamba_n_groups:-null}" \
+                'map(
+                    if .kind == "sliding_attention" then . + {window: $window}
+                    elif .kind == "recurrent" then . + {mamba: {d_conv: $d_conv, d_state: $d_state, d_inner: $d_inner, n_groups: $n_groups}}
+                    else .
+                    end
+                )')
+        else
+            layer_types_json=$(jq -n --argjson count "$num_hidden_layers" '[{kind: "full_attention", count: $count}]')
+        fi
     else
         layer_types_json=$(echo "$layer_types_raw" | jq -c '
             map(
