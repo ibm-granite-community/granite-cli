@@ -1,5 +1,5 @@
 # Granite Models Catalog
-# Generated: 2026-11-09 20:47:29 UTC
+# Generated: 2026-12-15 18:43:34 UTC
 # Source: HuggingFace ibm-granite organization
 
 - id: granite-3.0-1b-a400m-instruct
@@ -787,10 +787,6 @@
       precision: BF16
       size_gb: 3.678
       url: "https://huggingface.co/ibm-granite/granite-4.0-1b-speech-GGUF/blob/main/granite-4.0-1b-speech-bf16.gguf"
-    - format: GGUF
-      precision: F16
-      size_gb: 1.159
-      url: "https://huggingface.co/ibm-granite/granite-4.0-1b-speech-GGUF/blob/main/mmproj-model-f16.gguf"
     - format: safetensors
       precision: bfloat16
       size_gb: 4.627
@@ -2003,6 +1999,10 @@
       size_gb: 6.806
       url: "https://huggingface.co/ibm-granite/granite-4.1-3b"
     - format: MLX
+      precision: mxfp8
+      size_gb: 3.509
+      url: "https://huggingface.co/mlx-community/granite-4.1-3b-mxfp8"
+    - format: MLX
       precision: bfloat16
       size_gb: 6.806
       url: "https://huggingface.co/mlx-community/granite-4.1-3b-bf16"
@@ -2014,10 +2014,6 @@
       precision: mxfp4
       size_gb: 1.808
       url: "https://huggingface.co/mlx-community/granite-4.1-3b-mxfp4"
-    - format: MLX
-      precision: mxfp8
-      size_gb: 3.509
-      url: "https://huggingface.co/mlx-community/granite-4.1-3b-mxfp8"
     - format: MLX
       precision: 4bit
       size_gb: 2.127
@@ -2548,16 +2544,78 @@
       precision: BF16
       size_gb: 0.332
       url: "https://huggingface.co/ibm-granite/granite-docling-258M-GGUF/blob/main/granite-docling-258M-bf16.gguf"
-    - format: GGUF
-      precision: F16
-      size_gb: 0.19
-      url: "https://huggingface.co/ibm-granite/granite-docling-258M-GGUF/blob/main/mmproj-model-f16.gguf"
     - format: safetensors
       precision: bfloat16
       size_gb: 0.515
       url: "https://huggingface.co/ibm-granite/granite-docling-258M"
   description: |
     Granite Docling 258M for visual analysis and image understanding.
+  tags:
+    - efficient
+    - image
+    - multimodal
+    - vision
+
+- id: granite-docling-v2-2b
+  family: "Granite Docling"
+  version: ""
+  size: 2683522544
+  context_length: 8192
+  model_type: "Vision"
+  huggingface_repo: "ibm-granite/granite-docling-v2-2b"
+  native_dtype: "bfloat16"
+  architecture:
+    num_hidden_layers: 24
+    hidden_size: 2048
+    num_attention_heads: 16
+    num_key_value_heads: 4
+    head_dim: 128
+    layer_types:
+      - kind: full_attention
+        count: 24
+  supported_functions:
+    - Chat
+    - ImageUnderstanding
+  variants:
+    - format: safetensors
+      precision: bfloat16
+      size_gb: 5.367
+      url: "https://huggingface.co/ibm-granite/granite-docling-v2-2b"
+  description: |
+    Granite Docling 2b for visual analysis and image understanding.
+  tags:
+    - efficient
+    - image
+    - multimodal
+    - vision
+
+- id: granite-docling-v2-500m
+  family: "Granite Docling"
+  version: ""
+  size: 576574722
+  context_length: 8192
+  model_type: "Vision"
+  huggingface_repo: "ibm-granite/granite-docling-v2-500m"
+  native_dtype: "bfloat16"
+  architecture:
+    num_hidden_layers: 28
+    hidden_size: 1024
+    num_attention_heads: 16
+    num_key_value_heads: 4
+    head_dim: 64
+    layer_types:
+      - kind: full_attention
+        count: 28
+  supported_functions:
+    - Chat
+    - ImageUnderstanding
+  variants:
+    - format: safetensors
+      precision: bfloat16
+      size_gb: 1.153
+      url: "https://huggingface.co/ibm-granite/granite-docling-v2-500m"
+  description: |
+    Granite Docling 500m for visual analysis and image understanding.
   tags:
     - efficient
     - image
@@ -2720,7 +2778,10 @@
     head_dim: 64
     layer_types:
       - kind: full_attention
-        count: 22
+        count: 8
+      - kind: sliding_attention
+        count: 14
+        window: 128
   supported_functions:
     - Embeddings
   variants:
@@ -2730,6 +2791,40 @@
       url: "https://huggingface.co/ibm-granite/granite-embedding-311m-multilingual-r2"
   description: |
     Granite-Embedding-311M-Multilingual-R2 is a 311M parameter dense embedding model from the Granite Embeddings collection for high-quality multilingual text embeddings. It produces 768-dimensional vectors with a context length of up to 32,768 tokens. The model supports **200+ languages** (based on the multilingual pretraining corpus of the underlying encoder), with enhanced support for 52 languages and programming code that receive explicit retrieval-pair and cross-lingual training. All training data uses permissive, enterprise-friendly licenses, plus IBM-collected and IBM-generated datasets.
+  tags:
+    - efficient
+    - embedding
+    - retrieval
+
+- id: granite-embedding-748m-vision-r2
+  family: "Granite Embedding"
+  version: "r2"
+  size: 748183920
+  context_length: 8192
+  model_type: "Embedding"
+  huggingface_repo: "ibm-granite/granite-embedding-748m-vision-r2"
+  native_dtype: "bfloat16"
+  architecture:
+    num_hidden_layers: 22
+    hidden_size: 768
+    num_attention_heads: 12
+    num_key_value_heads: 12
+    head_dim: 64
+    layer_types:
+      - kind: full_attention
+        count: 8
+      - kind: sliding_attention
+        count: 14
+        window: 128
+  supported_functions:
+    - Embeddings
+  variants:
+    - format: safetensors
+      precision: bfloat16
+      size_gb: 1.496
+      url: "https://huggingface.co/ibm-granite/granite-embedding-748m-vision-r2"
+  description: |
+    Granite-Embedding-748M-Vision-R2 is a 748M parameter multimodal embedding model from the Granite Embeddings collection for retrieving document pages directly from their images. Given a text query, it finds the relevant pages of reports, slide decks, scanned forms, financial statements or manuals without an OCR, layout-analysis or chunking pipeline, and it remains a capable text retriever. One checkpoint produces two kinds of embedding from a single forward pass: a **768-dimensional single vector** per query or page for fast first-stage search, and **128-dimensional multi-vectors** (one per token) scored with late interaction (MaxSim) for high-accuracy search and reranking. The language backbone is [granite-embedding-311m-multilingual-r2](https://huggingface.co/ibm-granite/granite-embedding-311m-multilingual-r2), so queries can be written in many languages. All training data passed IBM's data clearance process, with technical, business and governance review.
   tags:
     - efficient
     - embedding
@@ -2751,7 +2846,10 @@
     head_dim: 32
     layer_types:
       - kind: full_attention
-        count: 12
+        count: 4
+      - kind: sliding_attention
+        count: 8
+        window: 128
   supported_functions:
     - Embeddings
   variants:
@@ -2782,7 +2880,10 @@
     head_dim: 64
     layer_types:
       - kind: full_attention
-        count: 22
+        count: 8
+      - kind: sliding_attention
+        count: 14
+        window: 128
   supported_functions:
     - Embeddings
   variants:
@@ -2813,7 +2914,10 @@
     head_dim: 64
     layer_types:
       - kind: full_attention
-        count: 22
+        count: 8
+      - kind: sliding_attention
+        count: 14
+        window: 128
   supported_functions:
     - Embeddings
   variants:
@@ -2844,7 +2948,10 @@
     head_dim: 32
     layer_types:
       - kind: full_attention
-        count: 12
+        count: 4
+      - kind: sliding_attention
+        count: 8
+        window: 128
   supported_functions:
     - Embeddings
   variants:
@@ -3500,10 +3607,6 @@
       precision: BF16
       size_gb: 3.678
       url: "https://huggingface.co/ibm-granite/granite-speech-4.1-2b-GGUF/blob/main/granite-speech-4.1-2b-bf16.gguf"
-    - format: GGUF
-      precision: F16
-      size_gb: 1.159
-      url: "https://huggingface.co/ibm-granite/granite-speech-4.1-2b-GGUF/blob/main/mmproj-model-f16.gguf"
     - format: safetensors
       precision: bfloat16
       size_gb: 4.832
@@ -3602,10 +3705,6 @@
       precision: BF16
       size_gb: 3.267
       url: "https://huggingface.co/ibm-granite/granite-speech-4.1-2b-plus-GGUF/blob/main/granite-speech-4.1-2b-plus-bf16.gguf"
-    - format: GGUF
-      precision: F16
-      size_gb: 1.168
-      url: "https://huggingface.co/ibm-granite/granite-speech-4.1-2b-plus-GGUF/blob/main/mmproj-model-f16.gguf"
     - format: safetensors
       precision: bfloat16
       size_gb: 4.224
@@ -3699,10 +3798,6 @@
       precision: BF16
       size_gb: 3.678
       url: "https://huggingface.co/ibm-granite/granite-speech-5.0-2b-GGUF/blob/main/granite-speech-5.0-2b-bf16.gguf"
-    - format: GGUF
-      precision: F16
-      size_gb: 1.159
-      url: "https://huggingface.co/ibm-granite/granite-speech-5.0-2b-GGUF/blob/main/mmproj-model-f16.gguf"
     - format: safetensors
       precision: bfloat16
       size_gb: 5.038
@@ -4120,10 +4215,6 @@
       precision: BF16
       size_gb: 5.069
       url: "https://huggingface.co/ibm-granite/granite-vision-3.3-2b-GGUF/blob/main/granite-vision-3.3-2b-bf16.gguf"
-    - format: GGUF
-      precision: F16
-      size_gb: 0.893
-      url: "https://huggingface.co/ibm-granite/granite-vision-3.3-2b-GGUF/blob/main/mmproj-model-f16.gguf"
     - format: safetensors
       precision: bfloat16
       size_gb: 5.951
@@ -4221,10 +4312,6 @@
       precision: BF16
       size_gb: 6.81
       url: "https://huggingface.co/ibm-granite/granite-vision-4.1-4b-GGUF/blob/main/granite-vision-4.1-4b-bf16.gguf"
-    - format: GGUF
-      precision: F16
-      size_gb: 1.162
-      url: "https://huggingface.co/ibm-granite/granite-vision-4.1-4b-GGUF/blob/main/mmproj-model-f16.gguf"
     - format: safetensors
       precision: bfloat16
       size_gb: 7.995
@@ -4234,6 +4321,63 @@
     performance on structured document extraction tasks — chart extraction, table extraction,
     and semantic key-value pair extraction — in a compact 4B parameter footprint, providing
     a lightweight alternative to much larger frontier models for these tasks:
+  tags:
+    - efficient
+    - image
+    - multimodal
+    - vision
+
+- id: granite-vision-5.0-4b
+  family: "Granite Vision"
+  version: "5.0"
+  size: 3997203904
+  context_length: 8192
+  model_type: "Vision"
+  huggingface_repo: "ibm-granite/granite-vision-5.0-4b"
+  native_dtype: "bfloat16"
+  architecture:
+    num_hidden_layers: 40
+    hidden_size: 2560
+    num_attention_heads: 40
+    num_key_value_heads: 8
+    head_dim: 64
+    layer_types:
+      - kind: full_attention
+        count: 40
+  supported_functions:
+    - Chat
+    - ImageUnderstanding
+    - ToolCalling
+  variants:
+    - format: GGUF
+      precision: Q4_K_M
+      size_gb: 2.1
+      url: "https://huggingface.co/ibm-granite/granite-vision-5.0-4b-GGUF/blob/main/granite-vision-5.0-4b-Q4_K_M.gguf"
+    - format: GGUF
+      precision: Q5_K_M
+      size_gb: 2.437
+      url: "https://huggingface.co/ibm-granite/granite-vision-5.0-4b-GGUF/blob/main/granite-vision-5.0-4b-Q5_K_M.gguf"
+    - format: GGUF
+      precision: Q6_K
+      size_gb: 2.796
+      url: "https://huggingface.co/ibm-granite/granite-vision-5.0-4b-GGUF/blob/main/granite-vision-5.0-4b-Q6_K.gguf"
+    - format: GGUF
+      precision: Q8_0
+      size_gb: 3.62
+      url: "https://huggingface.co/ibm-granite/granite-vision-5.0-4b-GGUF/blob/main/granite-vision-5.0-4b-Q8_0.gguf"
+    - format: GGUF
+      precision: BF16
+      size_gb: 6.81
+      url: "https://huggingface.co/ibm-granite/granite-vision-5.0-4b-GGUF/blob/main/granite-vision-5.0-4b-bf16.gguf"
+    - format: safetensors
+      precision: bfloat16
+      size_gb: 7.995
+      url: "https://huggingface.co/ibm-granite/granite-vision-5.0-4b"
+  description: |
+    Granite Vision 5.0 4B is a compact vision-language model (VLM) for visual document understanding. It extracts data from charts,
+    converts complex tables into structured formats, captures fields from forms and invoices, and describes images, figures and diagrams.
+    It is designed to complement document converters such as [Docling](https://github.com/docling-project/docling): the converter parses the page,
+    and Granite Vision enriches the result by extracting and summarizing the complex visual elements inside it.
   tags:
     - efficient
     - image
