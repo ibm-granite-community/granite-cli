@@ -95,12 +95,16 @@ impl ProviderCommands {
                     cfg.provider_type.clone(),
                     base_url,
                     if discovery { "yes" } else { "-" }.to_string(),
-                    hardware_label(ctx, cfg),
+                    host_label(ctx, cfg),
                     notes
                         .get(id)
                         .cloned()
                         .into_iter()
-                        .chain(legacy_hardware_note(cfg))
+                        .chain(legacy_link_note(cfg))
+                        .chain(
+                            address_mismatch(ctx, cfg)
+                                .map(|note| ctx.ui.warn_mark(&format!("⚠ {note}"))),
+                        )
                         .collect::<Vec<_>>()
                         .join("; "),
                 ]
@@ -116,14 +120,14 @@ impl ProviderCommands {
 
         ctx.ui.table(
             &format!("Configured Providers ({} providers)", rows.len()),
-            &["ID", "TYPE", "BASE URL", "DISCOVERY", "HARDWARE", "NOTES"],
+            &["ID", "TYPE", "BASE URL", "DISCOVERY", "HOST", "NOTES"],
             &rows,
         );
         Ok(())
     }
 
     pub(crate) async fn info(ctx: &mut crate::AppContext, id: &str) -> Result<()> {
-        // A configured provider's hardware link can be broken; an id that
+        // A configured provider's host link can be broken; an id that
         // names a catalog type is being browsed, not diagnosed. A run that
         // cannot ask prints the problem.
         if ctx.config().get_provider(id).is_some() {
@@ -191,10 +195,20 @@ impl ProviderCommands {
         ctx.ui
             .info(&format!("Type: {}", provider_def.provider_type));
 
-        // Get a name for this instance
-        let instance_id = match instance_id {
-            Some(instance_id_arg) => instance_id_arg.to_string(),
-            _ => ctx.ui.text("Instance name: ", provider_type)?,
+        // Get a name for this instance. Without one, the host is asked
+        // first, so the name can default to `<type>-<host>` for a provider
+        // on another machine.
+        let (instance_id, asked_host) = match instance_id {
+            Some(instance_id_arg) => (instance_id_arg.to_string(), None),
+            None => {
+                let host =
+                    crate::commands::HardwareCommands::choose_link(ctx, provider_type, None)?;
+                let default = match &host {
+                    crate::config::host::HostLink::Host(id) => format!("{provider_type}-{id}"),
+                    _ => provider_type.to_string(),
+                };
+                (ctx.ui.text("Instance name: ", &default)?, Some(host))
+            }
         };
 
         if !provider_def.authentication.is_empty() {
@@ -225,20 +239,53 @@ impl ProviderCommands {
             .ok_or_else(|| {
                 anyhow::anyhow!("No config schema registered for provider type '{provider_type}'")
             })?;
-        let defaults = prompt_defaults(provider_type, existing_config);
+        let mut defaults = prompt_defaults(provider_type, existing_config);
+        let current_link = existing_config.and_then(|c| c.host.clone());
 
-        let current_link = existing_config.and_then(|c| c.hardware.clone());
+        // The host before the settings, so the endpoint can default to the
+        // type's default URL at the host's address. A provider that stays on
+        // its host keeps its own endpoint as the default.
+        let host = match asked_host {
+            Some(host) => host,
+            None => crate::commands::HardwareCommands::choose_link(
+                ctx,
+                provider_type,
+                current_link.clone(),
+            )?,
+        };
+        let address = match &host {
+            crate::config::host::HostLink::Host(id) => {
+                ctx.config().get_host(id).map(|h| h.address.clone())
+            }
+            crate::config::host::HostLink::Local => Some(
+                ctx.config()
+                    .get_host(crate::config::host::LOCAL_HOST_ID)
+                    .map_or_else(
+                        || crate::config::host::LOCAL_ADDRESS.to_string(),
+                        |h| h.address.clone(),
+                    ),
+            ),
+            crate::config::host::HostLink::Unspecified => None,
+        };
+        if let Some(address) = address
+            && current_link.as_ref() != Some(&host)
+            && let Some(url) = ctx
+                .default_base_urls(provider_type)
+                .first()
+                .and_then(|url| crate::config::host::url_at(url, &address))
+            && let Some(fields) = defaults.as_object_mut()
+        {
+            fields.insert("base_url".to_string(), url.into());
+        }
 
         let config = prompt_from_schema(&*ctx.ui, &schema, &defaults)?;
-        let hardware =
-            crate::commands::HardwareCommands::choose_link(ctx, provider_type, current_link)?;
 
-        let hardware_note = hardware.profile_id().unwrap_or("not specified").to_string();
+        let host_note = host.host_id().unwrap_or("not specified").to_string();
         let provider_config = crate::config::ProviderConfig {
             provider_id: instance_id.clone(),
             provider_type: provider_type.to_string(),
             config,
-            hardware: Some(hardware),
+            host: Some(host),
         };
 
         ctx.config_mut()
@@ -262,8 +309,8 @@ impl ProviderCommands {
         }
 
         ctx.ui.info(&format!(
-            "\nProvider instance '{instance_id}' configured successfully (hardware: \
-             {hardware_note})."
+            "\nProvider instance '{instance_id}' configured successfully (host: \
+             {host_note})."
         ));
         // The schema prompt already asked whether to discover models; honour
         // it now that the provider is saved and reachable.
@@ -493,9 +540,12 @@ impl ProviderCommands {
                     let config_fields = crate::commands::shared::config_fields(&cfg.config);
                     instance_fields
                         .extend(config_fields.iter().map(|(k, v)| (k.as_str(), v.clone())));
-                    instance_fields.push(("Hardware", hardware_label(ctx, cfg)));
-                    if let Some(note) = legacy_hardware_note(cfg) {
+                    instance_fields.push(("Host", host_label(ctx, cfg)));
+                    if let Some(note) = legacy_link_note(cfg) {
                         instance_fields.push(("Note", note));
+                    }
+                    if let Some(note) = address_mismatch(ctx, cfg) {
+                        ctx.ui.warn(&format!("Provider '{id}': {note}"));
                     }
 
                     ctx.ui.detail(id, &instance_fields);
@@ -530,29 +580,56 @@ impl ProviderCommands {
     }
 }
 
-/// The HARDWARE column of `provider list`: the hardware profile id, "hosted"
-/// for a hosted provider with none, and a warning for any other provider
-/// with none, since fit cannot be estimated for it. A provider saved before
-/// links existed is estimated against `local`, which nobody chose, so it is
-/// shown with a warning.
-fn hardware_label(ctx: &crate::AppContext, cfg: &crate::config::ProviderConfig) -> String {
-    use crate::config::hardware::HardwareLink;
-    match &cfg.hardware {
+/// The HOST column of `provider list`: the host id, "hosted" for a hosted
+/// provider with none, and a warning for any other provider with none, since
+/// fit cannot be estimated for it. A provider saved before links existed is
+/// estimated on `local`, which nobody chose, so it is shown with a warning.
+fn host_label(ctx: &crate::AppContext, cfg: &crate::config::ProviderConfig) -> String {
+    use crate::config::host::HostLink;
+    match &cfg.host {
         None => ctx.ui.warn_mark("⚠ local (not set)"),
-        Some(HardwareLink::Unspecified)
-            if HardwareLink::default_for(&cfg.provider_type) == HardwareLink::Unspecified =>
+        Some(HostLink::Unspecified)
+            if HostLink::default_for(&cfg.provider_type) == HostLink::Unspecified =>
         {
             "hosted".to_string()
         }
-        Some(HardwareLink::Unspecified) => ctx.ui.warn_mark("⚠ not specified"),
-        Some(link) => link.profile_id().unwrap_or_default().to_string(),
+        Some(HostLink::Unspecified) => ctx.ui.warn_mark("⚠ not specified"),
+        Some(link) => link.host_id().unwrap_or_default().to_string(),
     }
 }
 
+/// When the host part of the provider's base URL is not its host's address,
+/// says so. The provider may reach the machine through another name, so
+/// this is a note, not an error. `None` for a provider with no saved link,
+/// no host, a host that is not configured, or no base URL.
+fn address_mismatch(
+    ctx: &crate::AppContext,
+    cfg: &crate::config::ProviderConfig,
+) -> Option<String> {
+    use crate::config::host::{HostLink, LOCAL_ADDRESS, LOCAL_HOST_ID, same_address, url_host};
+    let (host_id, address) = match cfg.host.as_ref()? {
+        HostLink::Local => (
+            LOCAL_HOST_ID.to_string(),
+            ctx.config()
+                .get_host(LOCAL_HOST_ID)
+                .map_or_else(|| LOCAL_ADDRESS.to_string(), |h| h.address.clone()),
+        ),
+        HostLink::Host(id) => (id.clone(), ctx.config().get_host(id)?.address.clone()),
+        HostLink::Unspecified => return None,
+    };
+    let in_url = url_host(cfg.config.get("base_url")?.as_str()?)?;
+    if same_address(&in_url, &address) {
+        return None;
+    }
+    Some(format!(
+        "base URL uses {in_url}, host '{host_id}' is at {address}"
+    ))
+}
+
 /// For a provider saved before links existed, the command that sets its
-/// hardware link.
-fn legacy_hardware_note(cfg: &crate::config::ProviderConfig) -> Option<String> {
-    if cfg.hardware.is_some() {
+/// host link.
+fn legacy_link_note(cfg: &crate::config::ProviderConfig) -> Option<String> {
+    if cfg.host.is_some() {
         return None;
     }
     let id = if cfg.provider_id == cfg.provider_type {
@@ -592,7 +669,7 @@ mod tests {
         ctx.config_mut().providers.insert(
             id.to_string(),
             ProviderConfig {
-                hardware: Default::default(),
+                host: Default::default(),
                 provider_id: id.to_string(),
                 provider_type: "openai-compatible".to_string(),
                 config: serde_json::json!({ "base_url": url }),
@@ -743,7 +820,7 @@ mod tests {
                     "base_url": "http://localhost:11434",
                     "discover_models": true
                 }),
-                hardware: Default::default(),
+                host: Default::default(),
             },
         );
         ctx.config_mut().providers.insert(
@@ -752,7 +829,7 @@ mod tests {
                 provider_id: "prod-openai".to_string(),
                 provider_type: "openai-compatible".to_string(),
                 config: serde_json::json!({ "base_url": "http://prod" }),
-                hardware: Default::default(),
+                host: Default::default(),
             },
         );
 
@@ -772,7 +849,7 @@ mod tests {
         ctx.config_mut().providers.insert(
             "prod-openai".to_string(),
             ProviderConfig {
-                hardware: Default::default(),
+                host: Default::default(),
                 provider_id: "prod-openai".to_string(),
                 provider_type: "openai-compatible".to_string(),
                 config: serde_json::json!({ "base_url": "http://prod" }),
@@ -781,7 +858,7 @@ mod tests {
         ctx.config_mut().providers.insert(
             "local-ollama".to_string(),
             ProviderConfig {
-                hardware: Default::default(),
+                host: Default::default(),
                 provider_id: "local-ollama".to_string(),
                 provider_type: "ollama".to_string(),
                 config: serde_json::json!({ "base_url": "http://localhost:11434" }),
@@ -790,7 +867,7 @@ mod tests {
         ctx.config_mut().providers.insert(
             "dev-openai".to_string(),
             ProviderConfig {
-                hardware: Default::default(),
+                host: Default::default(),
                 provider_id: "dev-openai".to_string(),
                 provider_type: "openai-compatible".to_string(),
                 config: serde_json::json!({ "base_url": "http://dev" }),
@@ -873,7 +950,7 @@ mod tests {
             ProviderConfig {
                 provider_id: "my-provider".to_string(),
                 provider_type: "openai-compatible".to_string(),
-                hardware: Default::default(),
+                host: Default::default(),
                 config: serde_json::json!({
                     "base_url": "http://localhost:11434",
                     "timeout_secs": 10,
@@ -898,16 +975,14 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn info_warns_about_a_broken_hardware_link_and_still_shows_the_provider() {
+    async fn info_warns_about_a_broken_host_link_and_still_shows_the_provider() {
         let ui = Arc::new(CaptureUi::default());
         *ui.interactive.borrow_mut() = Some(false);
         let mut ctx = crate::AppContext::new(Config::default(), ui.clone());
         ctx.config_mut().providers.insert(
             "llamacpp-spark".to_string(),
             ProviderConfig {
-                hardware: Some(crate::config::hardware::HardwareLink::Profile(
-                    "gone".to_string(),
-                )),
+                host: Some(crate::config::host::HostLink::Host("gone".to_string())),
                 provider_id: "llamacpp-spark".to_string(),
                 provider_type: "llama-cpp".to_string(),
                 config: serde_json::json!({ "base_url": "http://spark:8080" }),
@@ -931,7 +1006,7 @@ mod tests {
         ctx.config_mut().providers.insert(
             "custom-provider".to_string(),
             ProviderConfig {
-                hardware: Default::default(),
+                host: Default::default(),
                 provider_id: "custom-provider".to_string(),
                 provider_type: "not-a-real-type".to_string(),
                 config: serde_json::json!({}),
@@ -959,7 +1034,7 @@ mod tests {
             provider_id: "old-ollama".to_string(),
             provider_type: "ollama".to_string(),
             config: serde_json::json!({ "base_url": "http://old:11434" }),
-            hardware: Default::default(),
+            host: Default::default(),
         };
         let defaults = prompt_defaults("ollama", Some(&existing));
         assert_eq!(defaults["base_url"], "http://old:11434");
@@ -972,7 +1047,7 @@ mod tests {
             provider_id: "off-ollama".to_string(),
             provider_type: "ollama".to_string(),
             config: serde_json::json!({ "discover_models": false }),
-            hardware: Default::default(),
+            host: Default::default(),
         };
         let defaults = prompt_defaults("ollama", Some(&existing));
         assert_eq!(defaults["discover_models"], false);
@@ -985,7 +1060,7 @@ mod tests {
     async fn setup_fails_when_config_cannot_be_saved() {
         let home = crate::config::TestConfigHome::new();
         let mut ctx = test_ctx();
-        // A run that cannot ask: the hardware link takes the current or
+        // A run that cannot ask: the host link takes the current or
         // default value, and `local` is not detected and written.
         non_interactive(&ctx);
 
@@ -1008,11 +1083,11 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn setup_saves_the_hardware_link_and_keeps_an_existing_one() {
-        use crate::config::hardware::HardwareLink;
+    async fn setup_saves_the_host_link_and_keeps_an_existing_one() {
+        use crate::config::host::HostLink;
         let _home = crate::config::TestConfigHome::new();
         let mut ctx = test_ctx();
-        // A run that cannot ask: the hardware link takes the current or
+        // A run that cannot ask: the host link takes the current or
         // default value, and `local` is not detected and written.
         non_interactive(&ctx);
 
@@ -1021,25 +1096,19 @@ mod tests {
         ProviderCommands::setup(&mut ctx, "openai-compatible", Some("vllm-lab"), false)
             .await
             .unwrap();
-        let link = || {
-            ctx.config()
-                .get_provider("vllm-lab")
-                .unwrap()
-                .hardware
-                .clone()
-        };
-        assert_eq!(link(), Some(HardwareLink::Local));
+        let link = || ctx.config().get_provider("vllm-lab").unwrap().host.clone();
+        assert_eq!(link(), Some(HostLink::Local));
         assert!(
             infos!(ctx)
                 .iter()
-                .any(|m| m.contains("'vllm-lab' configured successfully (hardware: local)")),
+                .any(|m| m.contains("'vllm-lab' configured successfully (host: local)")),
             "{:?}",
             infos!(ctx)
         );
 
         ctx.config_mut()
             .update_provider("vllm-lab", |p| {
-                p.hardware = Some(HardwareLink::Profile("spark".to_string()))
+                p.host = Some(HostLink::Host("spark".to_string()))
             })
             .unwrap();
         ProviderCommands::setup(&mut ctx, "openai-compatible", Some("vllm-lab"), true)
@@ -1047,24 +1116,237 @@ mod tests {
             .unwrap();
 
         assert_eq!(
-            ctx.config().get_provider("vllm-lab").unwrap().hardware,
-            Some(HardwareLink::Profile("spark".to_string()))
+            ctx.config().get_provider("vllm-lab").unwrap().host,
+            Some(HostLink::Host("spark".to_string()))
+        );
+    }
+
+    /// An interactive context with `local` saved, so no question detects
+    /// the machine, and host `box` at `127.0.0.1`. llama-cpp's default URL
+    /// is a closed port, so the health check after setup fails at once.
+    async fn ctx_with_box() -> (crate::AppContext, Arc<CaptureUi>, String) {
+        let ui = Arc::new(CaptureUi::default());
+        let mut ctx = crate::AppContext::new(Config::new().unwrap(), ui.clone());
+        ctx.ensure_local_host(|| {
+            crate::utils::hardware::HardwareProfile::with_memory(
+                crate::utils::hardware::Memory::System { ram_gb: 32.0 },
+            )
+        })
+        .unwrap();
+        ctx.config_mut()
+            .insert_host(
+                "box",
+                crate::config::HostConfig {
+                    host_id: "box".to_string(),
+                    address: "127.0.0.1".to_string(),
+                    hardware: Vec::new(),
+                },
+            )
+            .unwrap();
+        let closed = crate::utils::test_support::closed_base_url().await;
+        let port = closed.rsplit(':').next().unwrap().to_string();
+        ctx.set_default_base_urls("llama-cpp", vec![format!("http://localhost:{port}")]);
+        (ctx, ui, port)
+    }
+
+    #[tokio::test]
+    async fn setup_links_to_a_configured_host_with_the_endpoint_at_its_address() {
+        use crate::config::host::HostLink;
+        let _home = crate::config::TestConfigHome::new();
+        let (mut ctx, ui, port) = ctx_with_box().await;
+        ui.select_answers.borrow_mut().push_back(1); // box
+
+        ProviderCommands::setup(&mut ctx, "llama-cpp", Some("llama-cpp-box"), false)
+            .await
+            .unwrap();
+
+        let provider = ctx.config().get_provider("llama-cpp-box").unwrap();
+        assert_eq!(provider.host, Some(HostLink::Host("box".to_string())));
+        assert_eq!(
+            provider.config["base_url"],
+            format!("http://127.0.0.1:{port}")
+        );
+        let (question, items, _) = &ui.select_prompts.borrow()[0];
+        assert_eq!(question, "Host this provider runs on");
+        assert_eq!(
+            items.len(),
+            4,
+            "local, box, create, not specified: {items:?}"
+        );
+        assert!(
+            ui.infos
+                .borrow()
+                .iter()
+                .any(|m| m.contains("'llama-cpp-box' configured successfully (host: box)"))
+        );
+    }
+
+    #[tokio::test]
+    async fn setup_can_create_a_host_and_put_the_endpoint_at_its_address() {
+        use crate::config::host::HostLink;
+        let _home = crate::config::TestConfigHome::new();
+        let (mut ctx, ui, port) = ctx_with_box().await;
+        ctx.config_mut().remove_host("box").unwrap();
+        // "create new host…", then "unknown" hardware: no profile other
+        // than `local` is configured, so the items are create and unknown.
+        ui.select_answers.borrow_mut().extend([1, 1]);
+        // The address; the id takes its default.
+        ui.text_answers
+            .borrow_mut()
+            .push_back("127.0.0.1".to_string());
+
+        ProviderCommands::setup(&mut ctx, "llama-cpp", Some("lab"), false)
+            .await
+            .unwrap();
+
+        assert_eq!(
+            ctx.config().get_host("host"),
+            Some(&crate::config::HostConfig {
+                host_id: "host".to_string(),
+                address: "127.0.0.1".to_string(),
+                hardware: Vec::new(),
+            })
+        );
+        let provider = ctx.config().get_provider("lab").unwrap();
+        assert_eq!(provider.host, Some(HostLink::Host("host".to_string())));
+        assert_eq!(
+            provider.config["base_url"],
+            format!("http://127.0.0.1:{port}")
+        );
+    }
+
+    #[tokio::test]
+    async fn a_provider_that_stays_on_its_host_keeps_its_endpoint_and_one_that_moves_does_not() {
+        use crate::config::host::HostLink;
+        let _home = crate::config::TestConfigHome::new();
+        let (mut ctx, ui, port) = ctx_with_box().await;
+        let own = "http://127.0.0.1:1".to_string();
+        ctx.config_mut().providers.insert(
+            "lab".to_string(),
+            ProviderConfig {
+                provider_id: "lab".to_string(),
+                provider_type: "llama-cpp".to_string(),
+                config: serde_json::json!({ "base_url": own }),
+                host: Some(HostLink::Host("box".to_string())),
+            },
+        );
+        let endpoint_default = |ui: &CaptureUi| {
+            ui.text_prompts
+                .borrow()
+                .iter()
+                .find(|(prompt, _)| prompt.contains("base_url") || prompt.contains("Base URL"))
+                .map(|(_, default)| default.clone())
+        };
+
+        // Stays on box: its own endpoint is offered.
+        ui.select_answers.borrow_mut().push_back(1);
+        ProviderCommands::setup(&mut ctx, "llama-cpp", Some("lab"), true)
+            .await
+            .unwrap();
+        assert_eq!(endpoint_default(&ui).as_deref(), Some(own.as_str()));
+
+        // Moves to local: the type's default URL at localhost.
+        ui.text_prompts.borrow_mut().clear();
+        ui.select_answers.borrow_mut().push_back(0);
+        ProviderCommands::setup(&mut ctx, "llama-cpp", Some("lab"), true)
+            .await
+            .unwrap();
+        let expected = format!("http://localhost:{port}");
+        assert_eq!(endpoint_default(&ui).as_deref(), Some(expected.as_str()));
+        assert_eq!(
+            ctx.config().get_provider("lab").unwrap().host,
+            Some(HostLink::Local)
+        );
+    }
+
+    #[tokio::test]
+    async fn without_a_name_the_host_is_asked_first_and_names_the_provider() {
+        let _home = crate::config::TestConfigHome::new();
+        let (mut ctx, ui, _) = ctx_with_box().await;
+        ui.select_answers.borrow_mut().push_back(1); // box
+
+        ProviderCommands::setup(&mut ctx, "llama-cpp", None, false)
+            .await
+            .unwrap();
+
+        let texts = ui.text_prompts.borrow();
+        assert_eq!(
+            texts[0],
+            ("Instance name: ".to_string(), "llama-cpp-box".to_string())
+        );
+        assert!(ctx.config().get_provider("llama-cpp-box").is_some());
+    }
+
+    #[tokio::test]
+    async fn a_base_url_at_another_address_than_the_host_s_is_noted() {
+        use crate::config::host::HostLink;
+        let _home = crate::config::TestConfigHome::new();
+        let (mut ctx, ui, _) = ctx_with_box().await;
+        for (id, url, host) in [
+            (
+                "moved",
+                "http://10.0.0.9:8080",
+                HostLink::Host("box".to_string()),
+            ),
+            (
+                "same",
+                "http://127.0.0.1:8080",
+                HostLink::Host("box".to_string()),
+            ),
+            ("loopback", "http://[::1]:11434", HostLink::Local),
+        ] {
+            ctx.config_mut().providers.insert(
+                id.to_string(),
+                ProviderConfig {
+                    provider_id: id.to_string(),
+                    provider_type: "llama-cpp".to_string(),
+                    config: serde_json::json!({ "base_url": url }),
+                    host: Some(host),
+                },
+            );
+        }
+
+        ProviderCommands::list(&ctx).unwrap();
+        ProviderCommands::info_detail(&ctx, "moved").unwrap();
+
+        let tables = ui.tables.borrow();
+        let notes = |id: &str| {
+            tables[0]
+                .2
+                .iter()
+                .find(|r| r[0] == id)
+                .unwrap()
+                .last()
+                .unwrap()
+                .clone()
+        };
+        assert_eq!(
+            notes("moved"),
+            "⚠ base URL uses 10.0.0.9, host 'box' is at 127.0.0.1"
+        );
+        assert_eq!(notes("same"), "");
+        assert_eq!(notes("loopback"), "");
+        assert_eq!(
+            *ui.warns.borrow(),
+            vec![
+                "Provider 'moved': base URL uses 10.0.0.9, host 'box' is at 127.0.0.1".to_string()
+            ]
         );
     }
 
     #[tokio::test]
     async fn setup_of_a_legacy_provider_offers_the_default_for_its_type() {
-        use crate::config::hardware::HardwareLink;
+        use crate::config::host::HostLink;
         let _home = crate::config::TestConfigHome::new();
         let mut ctx = test_ctx();
-        // A run that cannot ask: the hardware link takes the current or
+        // A run that cannot ask: the host link takes the current or
         // default value, and `local` is not detected and written.
         non_interactive(&ctx);
         ProviderCommands::setup(&mut ctx, "openai-compatible", Some("vllm-lab"), false)
             .await
             .unwrap();
         ctx.config_mut()
-            .update_provider("vllm-lab", |p| p.hardware = None)
+            .update_provider("vllm-lab", |p| p.host = None)
             .unwrap();
 
         ProviderCommands::setup(&mut ctx, "openai-compatible", Some("vllm-lab"), true)
@@ -1072,8 +1354,8 @@ mod tests {
             .unwrap();
 
         assert_eq!(
-            ctx.config().get_provider("vllm-lab").unwrap().hardware,
-            Some(HardwareLink::Local)
+            ctx.config().get_provider("vllm-lab").unwrap().host,
+            Some(HostLink::Local)
         );
     }
 
@@ -1133,50 +1415,46 @@ mod tests {
     }
 
     #[test]
-    fn hardware_column_shows_the_link_hosted_or_a_warning() {
-        use crate::config::hardware::HardwareLink;
+    fn host_column_shows_the_link_hosted_or_a_warning() {
+        use crate::config::host::HostLink;
         let ctx = crate::AppContext::new(
             crate::config::Config::default(),
             std::sync::Arc::new(crate::utils::ui::base::tests::CaptureUi::default()),
         );
-        let provider =
-            |provider_type: &str, hardware: HardwareLink| crate::config::ProviderConfig {
-                provider_id: "p".to_string(),
-                provider_type: provider_type.to_string(),
-                config: serde_json::json!({}),
-                hardware: Some(hardware),
-            };
+        let provider = |provider_type: &str, host: HostLink| crate::config::ProviderConfig {
+            provider_id: "p".to_string(),
+            provider_type: provider_type.to_string(),
+            config: serde_json::json!({}),
+            host: Some(host),
+        };
 
         assert_eq!(
-            hardware_label(&ctx, &provider("ollama", HardwareLink::Local)),
+            host_label(&ctx, &provider("ollama", HostLink::Local)),
             "local"
         );
         assert_eq!(
-            hardware_label(
+            host_label(
                 &ctx,
-                &provider("llama-cpp", HardwareLink::Profile("spark".to_string()))
+                &provider("llama-cpp", HostLink::Host("spark".to_string()))
             ),
             "spark"
         );
         assert_eq!(
-            hardware_label(&ctx, &provider("openrouter", HardwareLink::Unspecified)),
+            host_label(&ctx, &provider("openrouter", HostLink::Unspecified)),
             "hosted"
         );
         assert_eq!(
-            hardware_label(&ctx, &provider("llama-cpp", HardwareLink::Unspecified)),
+            host_label(&ctx, &provider("llama-cpp", HostLink::Unspecified)),
             "⚠ not specified"
         );
         // openai-compatible usually fronts a server the user runs, so "not
         // specified" is a warning for it, as for any provider the user runs.
         assert_eq!(
-            hardware_label(
-                &ctx,
-                &provider("openai-compatible", HardwareLink::Unspecified)
-            ),
+            host_label(&ctx, &provider("openai-compatible", HostLink::Unspecified)),
             "⚠ not specified"
         );
         assert_eq!(
-            hardware_label(&ctx, &provider("openai-compatible", HardwareLink::Local)),
+            host_label(&ctx, &provider("openai-compatible", HostLink::Local)),
             "local"
         );
     }
@@ -1192,7 +1470,7 @@ mod tests {
                     provider_id: id.to_string(),
                     provider_type: provider_type.to_string(),
                     config: serde_json::json!({}),
-                    hardware: None,
+                    host: None,
                 },
             );
         }

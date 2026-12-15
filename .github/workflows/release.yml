@@ -72,6 +72,21 @@ jobs:
         with:
           files: ${{ matrix.artifact }}
 
+  # ── Configuration conversion script ───────────────────────────────────────
+  # The error for a spec 0027 provider file tells users without a checkout
+  # to download the script from the latest release.
+  conversion-script:
+    name: Attach convert-0027-hosts.sh
+    needs: check
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - name: Upload script to release
+        uses: softprops/action-gh-release@8a0cd651e5b2365bd640854a3fa5dfc70e4875f3 # 3.0.4
+        with:
+          files: scripts/convert-0027-hosts.sh
+
   # ── Publish to crates.io ──────────────────────────────────────────────────
   publish:
     name: Publish to crates.io

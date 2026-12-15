@@ -3,9 +3,9 @@ use crate::AppContext;
 use crate::commands::shared::remediation::DependentsPolicy;
 use crate::config::HardwareConfig;
 use crate::config::hardware::{
-    CUSTOM_HARDWARE_TYPE, HardwareLink, LOCAL_HARDWARE_ID, LocalHardware, LocalMode,
-    UNSPECIFIED_HARDWARE, saved_figures,
+    CUSTOM_HARDWARE_TYPE, LOCAL_HARDWARE_ID, LocalHardware, LocalMode, saved_figures,
 };
+use crate::config::host::{HostLink, LOCAL_HOST_ID, UNSPECIFIED_HOST};
 use crate::utils::hardware::{HardwareProfile, MachineInfo, Memory, MemoryKind, detect_hardware};
 use crate::utils::hardware_catalog::{self, CatalogEntry, HARDWARE_CATALOG};
 use anyhow::{Result, anyhow, bail};
@@ -40,6 +40,9 @@ pub(crate) struct HardwareSetupArgs {
     /// `local`, as the `hardware` commands do. Set by `hardware setup`;
     /// callers that create a profile on the way leave it off.
     pub(crate) check_local: bool,
+    /// When the profile is shared and the user creates a new one, the host
+    /// whose devices may move to it. `None` offers every use.
+    pub(crate) for_host: Option<String>,
 }
 
 impl HardwareCommands {
@@ -145,7 +148,7 @@ impl HardwareCommands {
     }
 
     /// Rows for the configured hardware profiles, `local` first:
-    /// [id, type, memory, providers, notes]. Shared by `hardware list` and
+    /// [id, type, memory, hosts, providers, notes]. Shared by `hardware list` and
     /// the TUI. `unused` is as for [`Self::info_fields`].
     pub(crate) fn configured_rows(
         ctx: &AppContext,
@@ -165,6 +168,7 @@ impl HardwareCommands {
                     id.clone(),
                     hardware.hardware_type.clone(),
                     memory,
+                    hosts_using(ctx, id).join(", "),
                     providers_on(ctx, id).join(", "),
                     problem.unwrap_or_else(|| notes(hardware, unused)),
                 ]
@@ -267,36 +271,55 @@ impl HardwareCommands {
         Self::profile_for_fit_with(ctx, id, can_prompt, detect_hardware)
     }
 
-    /// The providers linked to hardware profile `id`, sorted.
+    /// The providers on hosts that list hardware profile `id`, sorted.
     pub(crate) fn providers_on(ctx: &AppContext, id: &str) -> Vec<String> {
         providers_on(ctx, id)
     }
 
-    /// Asks which hardware profile a provider of `provider_type` runs on:
-    /// `local`, another configured profile, "not specified", or a new
-    /// profile created with the `hardware setup` steps. `current` is offered
+    /// The devices of host `id` for a list or a question: each hardware
+    /// profile with its memory, "2 × " before one listed twice, and
+    /// "unknown" for a host with no devices.
+    pub(crate) fn devices_summary(ctx: &AppContext, id: &str) -> String {
+        let devices = ctx.config().host_hardware(id);
+        if devices.is_empty() {
+            return "unknown".to_string();
+        }
+        let mut counted: Vec<Use> = Vec::new();
+        for device in devices {
+            match counted.iter_mut().find(|(d, _)| *d == device) {
+                Some((_, n)) => *n += 1,
+                None => counted.push((device, 1)),
+            }
+        }
+        counted
+            .into_iter()
+            .map(|(device, n)| {
+                let memory = ctx
+                    .hardware_profile(&device)
+                    .map(|p| p.memory_summary())
+                    .unwrap_or_else(|e| e);
+                if n > 1 {
+                    format!("{n} × {device} ({memory})")
+                } else {
+                    format!("{device} ({memory})")
+                }
+            })
+            .collect::<Vec<_>>()
+            .join(", ")
+    }
+
+    /// Asks which host a provider of `provider_type` runs on: `local`,
+    /// another configured host, a new host made with the `host setup`
+    /// steps, or "not specified". `current` is offered
     /// first when the provider is being reconfigured; otherwise `local` for a
     /// provider the user runs and "not specified" for a hosted one.
     pub(crate) fn choose_link(
         ctx: &mut AppContext,
         provider_type: &str,
-        current: Option<HardwareLink>,
-    ) -> Result<HardwareLink> {
+        current: Option<HostLink>,
+    ) -> Result<HostLink> {
         let interactive = can_prompt(ctx);
         Self::choose_link_with(ctx, provider_type, current, interactive, detect_hardware)
-    }
-
-    /// Asks which hardware the servers the setup wizard looks for run on,
-    /// with the choices of [`Self::choose_link`], starting on `local`.
-    pub(crate) fn choose_target(ctx: &mut AppContext) -> Result<HardwareLink> {
-        let interactive = can_prompt(ctx);
-        Self::ask_link(
-            ctx,
-            "Hardware to run models on",
-            HardwareLink::Local,
-            interactive,
-            detect_hardware,
-        )
     }
 
     /// Whether this run can ask the user something: the output backend is
@@ -353,8 +376,179 @@ impl HardwareCommands {
         detect: impl FnOnce() -> HardwareProfile,
         can_prompt: bool,
     ) -> Result<Option<HardwareProfile>> {
+        let unused = Self::compare_local_profile(ctx, detect, can_prompt)?;
+        Self::compare_local_devices(ctx, can_prompt)?;
+        Ok(unused)
+    }
+
+    /// Compares the devices of this machine after the first, which the
+    /// `local` host lists as `local-2` and so on, with the ones detection
+    /// finds. A difference, such as a GPU added or removed, is never saved
+    /// on its own: an interactive run asks, and any other run keeps the
+    /// saved devices and warns on stderr.
+    fn compare_local_devices(ctx: &mut AppContext, can_prompt: bool) -> Result<()> {
+        // Only the devices detection wrote: a profile the user listed on
+        // `local`, or edited by hand, is theirs.
+        let saved: Vec<HardwareProfile> = ctx
+            .detected_local_devices()
+            .iter()
+            .filter_map(|id| ctx.hardware_profile(id).ok())
+            .collect();
+        let detected: Vec<HardwareProfile> =
+            ctx.other_gpus().into_iter().map(saved_figures).collect();
+        let same = saved.len() == detected.len()
+            && saved.iter().zip(&detected).all(|(a, b)| a.same_memory(b));
+        if same {
+            return Ok(());
+        }
+        let describe = |devices: &[HardwareProfile]| {
+            if devices.is_empty() {
+                "none".to_string()
+            } else {
+                devices
+                    .iter()
+                    .map(HardwareProfile::memory_summary)
+                    .collect::<Vec<_>>()
+                    .join(", ")
+            }
+        };
+        let (stored, found) = (describe(&saved), describe(&detected));
+        if !can_prompt {
+            ctx.ui.warn_stderr(&format!(
+                "The other GPUs of this machine differ from host '{LOCAL_HOST_ID}' (stored \
+                 {stored}, detected {found}). Using the stored devices. Run `granite-cli setup` \
+                 in a terminal to update."
+            ));
+            return Ok(());
+        }
+        ctx.ui.warn(&format!(
+            "The other GPUs of this machine differ from host '{LOCAL_HOST_ID}':\n    stored    \
+             {stored}\n    detected  {found}"
+        ));
+        if ctx.ui.confirm(
+            &format!("Update host '{LOCAL_HOST_ID}' to the detected devices?"),
+            true,
+        )? {
+            ctx.set_local_devices(detected)?;
+        }
+        Ok(())
+    }
+
+    /// The id to save a profile under, and the uses of a shared profile
+    /// that move to it, or `None` when the user keeps the profile that is
+    /// there. A profile listed by several hosts, or more than once on one
+    /// host, is shared: an interactive run asks whether to edit it for every
+    /// use or to create a new profile, and which uses move to it.
+    fn claim_id(
+        ctx: &AppContext,
+        id: &str,
+        args: &HardwareSetupArgs,
+        interactive: bool,
+    ) -> Result<Option<(String, Vec<Use>)>> {
+        let uses = uses_of(ctx, id);
+        let shared = ctx.config().get_hardware(id).is_some() && uses.len() > 1;
+        if !(shared && interactive) {
+            let keep = replace_existing(ctx, id, args.force_overwrite, interactive)?;
+            return Ok(keep.then(|| (id.to_string(), Vec::new())));
+        }
+        ctx.ui.warn(&format!(
+            "'{id}' is used by {}.",
+            join_and(&uses.iter().map(|u| use_label(ctx, u)).collect::<Vec<_>>())
+        ));
+        let (question, create) = match &args.for_host {
+            Some(host) => (
+                format!("Edit the shared profile, or create a new one for {host}?"),
+                format!("Create a new profile for {host}"),
+            ),
+            None => (
+                "Edit the shared profile, or create a new one?".to_string(),
+                "Create a new profile".to_string(),
+            ),
+        };
+        let items = ["Edit the shared profile".to_string(), create];
+        if ctx.ui.select(&question, &items, 0)? == 0 {
+            return Ok(Some((id.to_string(), Vec::new())));
+        }
+        let offered: Vec<Use> = match &args.for_host {
+            Some(host) => uses.iter().filter(|(h, _)| h == host).cloned().collect(),
+            None => uses.clone(),
+        };
+        let picked: Vec<Use> = if offered.len() == 1 {
+            offered
+        } else {
+            let (question, labels): (String, Vec<String>) = match &args.for_host {
+                Some(host) => (
+                    format!("Which devices on {host} use the new profile?"),
+                    offered
+                        .iter()
+                        .map(|(_, i)| format!("device {}", i + 1))
+                        .collect(),
+                ),
+                None => (
+                    "Which uses move to the new profile?".to_string(),
+                    offered.iter().map(|u| use_label(ctx, u)).collect(),
+                ),
+            };
+            let mut defaults = vec![false; labels.len()];
+            if args.for_host.is_some() {
+                defaults[0] = true;
+            }
+            let chosen = ctx.ui.multi_select(&question, &labels, &defaults)?;
+            chosen.into_iter().map(|i| offered[i].clone()).collect()
+        };
+        if picked.is_empty() {
+            ctx.ui.info(&format!(
+                "No use moves to a new profile; '{id}' is unchanged."
+            ));
+            return Ok(None);
+        }
+        let default = format!("{id}-{}", picked[0].0);
+        let new_id = loop {
+            let answer = ctx.ui.text("Profile id", &default)?;
+            let answer = answer.trim().to_string();
+            let taken = ctx.config().get_hardware(&answer).is_some();
+            match check_profile_id(&answer) {
+                Ok(()) if !taken => break answer,
+                Ok(()) => ctx.ui.warn(&format!(
+                    "hardware profile '{answer}' is already configured"
+                )),
+                Err(e) => ctx.ui.warn(&e.to_string()),
+            }
+        };
+        Ok(Some((new_id, picked)))
+    }
+
+    /// Edits hardware profile `profile`, which host `host` lists, from `host
+    /// setup`, and returns the host's devices afterwards: unchanged when the
+    /// profile is edited for every use, and with the devices the user picked
+    /// moved to a new profile otherwise.
+    pub(crate) fn edit_for_host(
+        ctx: &mut AppContext,
+        profile: &str,
+        host: &str,
+    ) -> Result<Vec<String>> {
+        let hardware_type = ctx
+            .config()
+            .get_hardware(profile)
+            .map(|hw| hw.hardware_type.clone())
+            .ok_or_else(|| not_configured(ctx, profile))?;
+        let args = HardwareSetupArgs {
+            target: Some(hardware_type),
+            id: Some(profile.to_string()),
+            for_host: Some(host.to_string()),
+            ..Default::default()
+        };
+        Self::setup_with(ctx, args, true, detect_hardware)?;
+        Ok(ctx.config().host_hardware(host))
+    }
+
+    fn compare_local_profile(
+        ctx: &mut AppContext,
+        detect: impl FnOnce() -> HardwareProfile,
+        can_prompt: bool,
+    ) -> Result<Option<HardwareProfile>> {
         let Some(saved) = ctx.config().get_hardware(LOCAL_HARDWARE_ID) else {
-            ctx.ensure_local_hardware(detect)?;
+            ctx.ensure_local_host(detect)?;
             return Ok(None);
         };
         let headroom = saved.headroom;
@@ -449,74 +643,59 @@ impl HardwareCommands {
     fn choose_link_with(
         ctx: &mut AppContext,
         provider_type: &str,
-        current: Option<HardwareLink>,
+        current: Option<HostLink>,
         interactive: bool,
         detect: impl FnOnce() -> HardwareProfile,
-    ) -> Result<HardwareLink> {
-        let default = current.unwrap_or_else(|| HardwareLink::default_for(provider_type));
-        Self::ask_link(
-            ctx,
-            "Hardware this provider runs on",
-            default,
-            interactive,
-            detect,
-        )
-    }
-
-    /// Asks `question` with the choices of [`Self::choose_link`], starting
-    /// on `default`, and returns `default` without asking when the run is
-    /// not `interactive`.
-    fn ask_link(
-        ctx: &mut AppContext,
-        question: &str,
-        default: HardwareLink,
-        interactive: bool,
-        detect: impl FnOnce() -> HardwareProfile,
-    ) -> Result<HardwareLink> {
+    ) -> Result<HostLink> {
+        let default = current.unwrap_or_else(|| HostLink::default_for(provider_type));
         if !interactive {
             return Ok(default);
         }
-        ctx.ensure_local_hardware(detect)?;
+        ctx.ensure_local_host(detect)?;
         let mut others: Vec<String> = ctx
             .config()
-            .hardware
+            .hosts
             .keys()
-            .filter(|id| id.as_str() != LOCAL_HARDWARE_ID)
+            .filter(|id| id.as_str() != LOCAL_HOST_ID)
             .cloned()
             .collect();
         others.sort();
-        let mut links = vec![HardwareLink::Local];
-        let local = ctx
-            .hardware_profile(LOCAL_HARDWARE_ID)
-            .map(|p| format!("local (this machine, {})", p.memory_summary()))
-            .unwrap_or_else(|_| "local (this machine)".to_string());
-        let mut items = vec![local];
+        let mut links = vec![HostLink::Local];
+        let mut items = vec![format!(
+            "local (this machine, {})",
+            Self::devices_summary(ctx, LOCAL_HOST_ID)
+        )];
         for id in others {
-            let summary = ctx
-                .hardware_profile(&id)
-                .map(|p| p.memory_summary())
-                .unwrap_or_else(|e| e);
-            items.push(format!("{id} ({summary})"));
-            links.push(HardwareLink::Profile(id));
+            let address = ctx
+                .config()
+                .get_host(&id)
+                .map(|h| h.address.clone())
+                .unwrap_or_default();
+            items.push(format!(
+                "{id} ({address}, {})",
+                Self::devices_summary(ctx, &id)
+            ));
+            links.push(HostLink::Host(id));
         }
-        links.push(HardwareLink::Unspecified);
-        items.push("not specified (fit cannot be estimated)".to_string());
-        items.push("create new profile…".to_string());
-        let default_index = links.iter().position(|l| *l == default).unwrap_or(0);
-        let picked = ctx.ui.select(question, &items, default_index)?;
-        if picked < links.len() {
-            return Ok(links[picked].clone());
+        items.push("create new host…".to_string());
+        items.push("not specified (a hosted service; fit cannot be estimated)".to_string());
+        let create = links.len();
+        links.push(HostLink::Unspecified);
+        let default_index = match links.iter().position(|l| *l == default) {
+            Some(i) if i == create => i + 1,
+            Some(i) => i,
+            None => 0,
+        };
+        let picked = ctx
+            .ui
+            .select("Host this provider runs on", &items, default_index)?;
+        match picked.cmp(&create) {
+            std::cmp::Ordering::Less => Ok(links[picked].clone()),
+            std::cmp::Ordering::Equal => {
+                Ok(HostLink::Host(crate::commands::HostCommands::create(ctx)?))
+            }
+            std::cmp::Ordering::Greater => Ok(HostLink::Unspecified),
         }
-        // Declining to replace a profile under the id typed leaves no new
-        // profile to link.
-        let id = Self::setup_with(
-            ctx,
-            HardwareSetupArgs::default(),
-            interactive,
-            detect_hardware,
-        )?
-        .ok_or_else(|| anyhow!("no hardware profile to link; hardware setup was skipped"))?;
-        Ok(HardwareLink::Profile(id))
     }
 
     fn profile_for_fit_with(
@@ -606,7 +785,7 @@ impl HardwareCommands {
                 "Configured Hardware ({})",
                 count(rows.len(), "profile", "profiles")
             ),
-            &["ID", "TYPE", "MEMORY", "PROVIDERS", "NOTES"],
+            &["ID", "TYPE", "MEMORY", "HOSTS", "PROVIDERS", "NOTES"],
             &rows,
         );
     }
@@ -625,16 +804,35 @@ impl HardwareCommands {
                  `custom` or `local`"
             ),
         };
+        // `hardware setup <profile id>` changes that profile.
+        let (target, args) = match ctx.config().get_hardware(&target) {
+            Some(hw)
+                if hardware_catalog::find(&target).is_none()
+                    && target != LOCAL_HARDWARE_ID
+                    && target != CUSTOM_HARDWARE_TYPE
+                    && args.id.is_none() =>
+            {
+                let args = HardwareSetupArgs {
+                    id: Some(target.clone()),
+                    ..args
+                };
+                (hw.hardware_type.clone(), args)
+            }
+            _ => (target, args),
+        };
         check_flags(&target, &args)?;
         // Taken by `setup local`, or by the check of `local` below.
         let mut detect = Some(detect);
+        // The uses of a shared profile that move to the new one.
+        let mut moves: Vec<Use> = Vec::new();
         let mut config = match target.as_str() {
             LOCAL_HARDWARE_ID => setup_local(ctx, &args, interactive, detect.take().unwrap())?,
             CUSTOM_HARDWARE_TYPE => {
                 let id = profile_id(ctx, &args, None, interactive)?;
-                if !replace_existing(ctx, &id, args.force_overwrite, interactive)? {
+                let Some((id, picked)) = Self::claim_id(ctx, &id, &args, interactive)? else {
                     return Ok(None);
-                }
+                };
+                moves = picked;
                 let profile = typed_figures(ctx, &args, interactive)?;
                 HardwareConfig::custom(&id, profile)
             }
@@ -647,9 +845,10 @@ impl HardwareCommands {
                 })?;
                 let memory = catalog_size(ctx, entry, args.memory, interactive)?;
                 let id = profile_id(ctx, &args, Some(catalog_id), interactive)?;
-                if !replace_existing(ctx, &id, args.force_overwrite, interactive)? {
+                let Some((id, picked)) = Self::claim_id(ctx, &id, &args, interactive)? else {
                     return Ok(None);
-                }
+                };
+                moves = picked;
                 HardwareConfig::catalog(&id, catalog_id, memory)
             }
         };
@@ -663,6 +862,7 @@ impl HardwareCommands {
             Self::check_local_or_warn(ctx, detect, interactive);
         }
         ctx.config_mut().insert_hardware(&id, config)?;
+        move_uses(ctx, &moves, &id)?;
         let summary = ctx
             .hardware_profile(&id)
             .map(|p| p.memory_summary())
@@ -765,13 +965,87 @@ fn setup_command(id: &str) -> String {
     }
 }
 
+/// The hosts that list hardware profile `id`, sorted, with `local` for the
+/// `local` profile before the `local` host is saved.
+fn hosts_using(ctx: &AppContext, id: &str) -> Vec<String> {
+    let config = ctx.config();
+    let mut ids: Vec<String> = config.hosts.keys().cloned().collect();
+    if !ids.iter().any(|h| h == LOCAL_HOST_ID) {
+        ids.push(LOCAL_HOST_ID.to_string());
+    }
+    ids.retain(|host| config.host_hardware(host).iter().any(|h| h == id));
+    ids.sort();
+    ids
+}
+
+/// A host that lists a hardware profile, and the position, from 0, of that
+/// device in the host's list.
+type Use = (String, usize);
+
+/// Each use of hardware profile `id`, hosts sorted by id.
+fn uses_of(ctx: &AppContext, id: &str) -> Vec<Use> {
+    let mut hosts: Vec<String> = ctx.config().hosts.keys().cloned().collect();
+    if !hosts.iter().any(|h| h == LOCAL_HOST_ID) {
+        hosts.push(LOCAL_HOST_ID.to_string());
+    }
+    hosts.sort();
+    let mut uses = Vec::new();
+    for host in hosts {
+        for (i, device) in ctx.config().host_hardware(&host).iter().enumerate() {
+            if device == id {
+                uses.push((host.clone(), i));
+            }
+        }
+    }
+    uses
+}
+
+/// A use as the questions name it: the host, and the device number when
+/// the host lists the profile more than once.
+fn use_label(ctx: &AppContext, (host, i): &Use) -> String {
+    let devices = ctx.config().host_hardware(host);
+    let id = &devices[*i];
+    if devices.iter().filter(|d| *d == id).count() > 1 {
+        format!("{host} (device {})", i + 1)
+    } else {
+        host.clone()
+    }
+}
+
+/// "a", "a and b", "a, b and c".
+fn join_and(items: &[String]) -> String {
+    match items {
+        [] => String::new(),
+        [one] => one.clone(),
+        [rest @ .., last] => format!("{} and {last}", rest.join(", ")),
+    }
+}
+
+/// Points each use in `moves` at profile `id`.
+fn move_uses(ctx: &mut AppContext, moves: &[Use], id: &str) -> Result<()> {
+    for (host, i) in moves {
+        let Some(mut config) = ctx.config().get_host(host).cloned() else {
+            continue;
+        };
+        if let Some(device) = config.hardware.get_mut(*i) {
+            *device = id.to_string();
+        }
+        ctx.config_mut().insert_host(host, config)?;
+    }
+    Ok(())
+}
+
 /// See [`HardwareCommands::providers_on`].
 fn providers_on(ctx: &AppContext, id: &str) -> Vec<String> {
     let mut ids: Vec<String> = ctx
         .config()
         .providers
         .values()
-        .filter(|p| p.hardware_link().profile_id() == Some(id))
+        .filter(|p| {
+            p.host_link()
+                .host_id()
+                .is_some_and(|host| ctx.config().host_hardware(host).iter().any(|h| h == id))
+        })
         .map(|p| p.provider_id.clone())
         .collect();
     ids.sort();
@@ -1001,7 +1275,7 @@ fn check_profile_id(id: &str) -> Result<()> {
     if id.is_empty() {
         bail!("a hardware profile needs an id");
     }
-    if id == LOCAL_HARDWARE_ID || id == CUSTOM_HARDWARE_TYPE || id == UNSPECIFIED_HARDWARE {
+    if id == LOCAL_HARDWARE_ID || id == CUSTOM_HARDWARE_TYPE || id == UNSPECIFIED_HOST {
         bail!("'{id}' is reserved; choose another id");
     }
     let allowed = |c: char| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.');
@@ -1258,7 +1532,7 @@ mod tests {
             .insert_provider(
                 "ollama",
                 crate::config::ProviderConfig {
-                    hardware: Default::default(),
+                    host: Default::default(),
                     provider_id: "ollama".to_string(),
                     provider_type: "ollama".to_string(),
                     config: serde_json::json!({}),
@@ -1277,13 +1551,14 @@ mod tests {
                 "local",
                 "local",
                 "unified 29.2 GB",
+                "local",
                 "ollama",
                 "auto-detected"
             ]
         );
         assert_eq!(
             rows[1],
-            vec!["spark", "dgx-spark", "unified 128.0 GB", "", ""]
+            vec!["spark", "dgx-spark", "unified 128.0 GB", "", "", ""]
         );
     }
 
@@ -1945,7 +2220,7 @@ mod tests {
         let tables = ui.tables.borrow();
         let (title, _, rows) = &tables[0];
         assert_eq!(title, "Configured Hardware (1 profile)");
-        assert_eq!(rows[0][4], "auto; detected unified 38.9 GB (not used)");
+        assert_eq!(rows[0][5], "auto; detected unified 38.9 GB (not used)");
         let details = ui.details.borrow();
         let detected = details[0].1.iter().find(|(k, _)| k == "Detected").unwrap();
         assert_eq!(detected.1, "unified 38.9 GB (not used)");
@@ -2419,9 +2694,78 @@ mod tests {
         assert!(ctx.config().get_hardware("dgx-spark").is_none());
     }
 
+    // -- the other devices of this machine -----------------------------------------
+
+    fn card_24() -> HardwareProfile {
+        HardwareProfile::with_memory(Memory::Discrete {
+            vram_gb: 24.0,
+            ram_gb: Some(64.0),
+        })
+    }
+
+    #[test]
+    fn the_check_asks_when_a_gpu_is_added_and_saves_it_when_told_to() {
+        let _home = TestConfigHome::new();
+        let ui = Arc::new(CaptureUi::default());
+        let mut ctx = ctx_with_local(&ui, card_24());
+        assert_eq!(ctx.config().host_hardware(LOCAL_HOST_ID), vec!["local"]);
+        ctx.set_other_gpus(vec![card_24()]);
+        ui.confirm_answers.borrow_mut().push_back(true);
+
+        HardwareCommands::check_local(&mut ctx, card_24, true).unwrap();
+
+        assert_eq!(
+            ui.confirm_prompts.borrow()[0].0,
+            "Update host 'local' to the detected devices?"
+        );
+        assert_eq!(
+            ctx.config().host_hardware(LOCAL_HOST_ID),
+            vec!["local", "local-2"]
+        );
+    }
+
+    #[test]
+    fn the_check_asks_when_a_gpu_is_removed_and_keeps_the_devices_when_it_cannot_ask() {
+        let _home = TestConfigHome::new();
+        let ui = Arc::new(CaptureUi::default());
+        let mut ctx = ctx_with_local(&ui, card_24());
+        ctx.set_local_devices(vec![card_24()]).unwrap();
+        ctx.set_other_gpus(Vec::new());
+
+        HardwareCommands::check_local(&mut ctx, card_24, false).unwrap();
+        assert_eq!(
+            ctx.config().host_hardware(LOCAL_HOST_ID),
+            vec!["local", "local-2"]
+        );
+        assert!(
+            ui.stderr_warns.borrow()[0].starts_with("The other GPUs of this machine differ"),
+            "{:?}",
+            ui.stderr_warns.borrow()
+        );
+
+        ui.confirm_answers.borrow_mut().push_back(true);
+        HardwareCommands::check_local(&mut ctx, card_24, true).unwrap();
+        assert_eq!(ctx.config().host_hardware(LOCAL_HOST_ID), vec!["local"]);
+        assert!(ctx.config().get_hardware("local-2").is_none());
+    }
+
+    #[test]
+    fn the_check_says_nothing_when_the_devices_match() {
+        let _home = TestConfigHome::new();
+        let ui = Arc::new(CaptureUi::default());
+        let mut ctx = ctx_with_local(&ui, card_24());
+        ctx.set_other_gpus(vec![card_24()]);
+        ctx.set_local_devices(vec![card_24()]).unwrap();
+
+        HardwareCommands::check_local(&mut ctx, card_24, true).unwrap();
+
+        assert!(ui.confirm_prompts.borrow().is_empty());
+        assert!(ui.warns.borrow().is_empty());
+    }
+
     // -- linking providers ----------------------------------------------------------
 
-    fn insert_provider(ctx: &mut AppContext, id: &str, provider_type: &str, link: HardwareLink) {
+    fn insert_provider(ctx: &mut AppContext, id: &str, provider_type: &str, link: HostLink) {
         ctx.config_mut()
             .insert_provider(
                 id,
@@ -2429,82 +2773,63 @@ mod tests {
                     provider_id: id.to_string(),
                     provider_type: provider_type.to_string(),
                     config: serde_json::json!({}),
-                    hardware: Some(link),
+                    host: Some(link),
                 },
             )
             .unwrap();
     }
 
+    fn insert_host(ctx: &mut AppContext, id: &str, hardware: &[&str]) {
+        ctx.config_mut()
+            .insert_host(
+                id,
+                crate::config::HostConfig {
+                    host_id: id.to_string(),
+                    address: format!("{id}.lan"),
+                    hardware: hardware.iter().map(|h| h.to_string()).collect(),
+                },
+            )
+            .unwrap();
+    }
+
+    fn with_spark(ctx: &mut AppContext) {
+        ctx.config_mut()
+            .insert_hardware(
+                "spark",
+                HardwareConfig::catalog("spark", "dgx-spark", 128.0),
+            )
+            .unwrap();
+    }
+
     #[test]
-    fn provider_setup_can_create_and_link_a_hardware_profile() {
+    fn provider_setup_offers_local_the_configured_hosts_and_not_specified() {
         let _home = TestConfigHome::new();
         let ui = Arc::new(CaptureUi::default());
         let mut ctx = ctx_with_local(&ui, mac_36());
-        let spark = HARDWARE_CATALOG
-            .iter()
-            .filter(|e| e.family == "NVIDIA Workstation")
-            .position(|e| e.id == "dgx-spark")
-            .unwrap();
-        // "create new profile…" is last: local, not specified, create. Then
-        // the family and the device in it.
-        ui.select_answers
-            .borrow_mut()
-            .extend([2, family_index("NVIDIA Workstation"), spark]);
-        ui.text_answers.borrow_mut().push_back("spark".to_string());
+        with_spark(&mut ctx);
+        insert_host(&mut ctx, "pgx", &["spark"]);
+        ui.select_answers.borrow_mut().push_back(1);
 
         let link =
             HardwareCommands::choose_link_with(&mut ctx, "llama-cpp", None, true, no_detection)
                 .unwrap();
 
-        assert_eq!(link, HardwareLink::Profile("spark".to_string()));
-        assert!(ctx.config().get_hardware("spark").is_some());
+        assert_eq!(link, HostLink::Host("pgx".to_string()));
         let (_, items, default) = &ui.select_prompts.borrow()[0];
-        assert_eq!(items[0], "local (this machine, unified 29.2 GB)");
+        assert_eq!(
+            *items,
+            vec![
+                "local (this machine, local (unified 29.2 GB))".to_string(),
+                "pgx (pgx.lan, spark (unified 128.0 GB))".to_string(),
+                "create new host…".to_string(),
+                "not specified (a hosted service; fit cannot be estimated)".to_string(),
+            ]
+        );
         assert_eq!(*default, 0);
     }
 
     #[test]
-    fn provider_setup_declining_to_replace_the_typed_id_is_an_error() {
-        let _home = TestConfigHome::new();
-        let ui = Arc::new(CaptureUi::default());
-        let mut ctx = ctx_with_local(&ui, mac_36());
-        let lab = HardwareSetupArgs {
-            target: Some(CUSTOM_HARDWARE_TYPE.to_string()),
-            id: Some("spark".to_string()),
-            kind: Some(MemoryKind::Discrete),
-            memory: Some(24.0),
-            ..Default::default()
-        };
-        setup(&mut ctx, lab, false).unwrap();
-        let spark = HARDWARE_CATALOG
-            .iter()
-            .filter(|e| e.family == "NVIDIA Workstation")
-            .position(|e| e.id == "dgx-spark")
-            .unwrap();
-        // local, spark, not specified, create. Then the family and the
-        // device, the id of the existing profile, and no to replacing it.
-        ui.select_answers
-            .borrow_mut()
-            .extend([3, family_index("NVIDIA Workstation"), spark]);
-        ui.text_answers.borrow_mut().push_back("spark".to_string());
-        ui.confirm_answers.borrow_mut().push_back(false);
-
-        let err =
-            HardwareCommands::choose_link_with(&mut ctx, "llama-cpp", None, true, no_detection)
-                .unwrap_err();
-
-        assert_eq!(
-            err.to_string(),
-            "no hardware profile to link; hardware setup was skipped"
-        );
-        assert_eq!(
-            ctx.hardware_profile("spark").unwrap().memory.vram_gb(),
-            Some(24.0)
-        );
-    }
-
-    #[test]
-    fn provider_setup_writes_local_first_so_the_question_shows_its_figures() {
+    fn provider_setup_writes_the_local_host_first_so_the_question_shows_its_figures() {
         let _home = TestConfigHome::new();
         let ui = Arc::new(CaptureUi::default());
         let mut ctx = ctx(&ui);
@@ -2512,10 +2837,11 @@ mod tests {
         let link =
             HardwareCommands::choose_link_with(&mut ctx, "llama-cpp", None, true, mac_36).unwrap();
 
-        assert_eq!(link, HardwareLink::Local);
+        assert_eq!(link, HostLink::Local);
         let (_, items, _) = &ui.select_prompts.borrow()[0];
-        assert_eq!(items[0], "local (this machine, unified 29.2 GB)");
+        assert_eq!(items[0], "local (this machine, local (unified 29.2 GB))");
         assert_eq!(ui.stderr_infos.borrow().len(), 1);
+        assert!(ctx.config().get_host(LOCAL_HOST_ID).is_some());
     }
 
     #[test]
@@ -2528,31 +2854,21 @@ mod tests {
             HardwareCommands::choose_link_with(&mut ctx, "openrouter", None, true, no_detection)
                 .unwrap();
 
-        assert_eq!(link, HardwareLink::Unspecified);
+        assert_eq!(link, HostLink::Unspecified);
         assert_eq!(
             HardwareCommands::choose_link_with(&mut ctx, "openrouter", None, false, no_detection)
                 .unwrap(),
-            HardwareLink::Unspecified
+            HostLink::Unspecified
         );
     }
 
     #[test]
-    fn removing_a_linked_profile_lists_its_providers_and_can_be_cancelled() {
+    fn removing_a_profile_a_host_lists_names_the_host_and_can_be_cancelled() {
         let _home = TestConfigHome::new();
         let ui = Arc::new(CaptureUi::default());
         let mut ctx = ctx_with_local(&ui, mac_36());
-        ctx.config_mut()
-            .insert_hardware(
-                "spark",
-                HardwareConfig::catalog("spark", "dgx-spark", 128.0),
-            )
-            .unwrap();
-        insert_provider(
-            &mut ctx,
-            "llamacpp-spark",
-            "llama-cpp",
-            HardwareLink::Profile("spark".to_string()),
-        );
+        with_spark(&mut ctx);
+        insert_host(&mut ctx, "pgx", &["spark"]);
         ui.select_answers.borrow_mut().push_back(1); // Cancel
 
         HardwareCommands::remove_profile(&mut ctx, "spark", None).unwrap();
@@ -2561,29 +2877,33 @@ mod tests {
             ui.warns.borrow()[0],
             "Other instances depend on hardware profile 'spark':"
         );
-        assert_eq!(ui.infos.borrow()[0], "  - provider 'llamacpp-spark'");
+        assert_eq!(ui.infos.borrow()[0], "  - host 'pgx'");
         assert_eq!(ui.infos.borrow()[1], "Keeping hardware profile 'spark'.");
         assert!(ctx.config().get_hardware("spark").is_some());
     }
 
     #[test]
-    fn providers_on_follows_each_providers_link() {
+    fn providers_on_follows_each_provider_s_host() {
         let _home = TestConfigHome::new();
         let ui = Arc::new(CaptureUi::default());
         let mut ctx = ctx_with_local(&ui, mac_36());
-        insert_provider(&mut ctx, "ollama", "ollama", HardwareLink::Local);
+        with_spark(&mut ctx);
+        insert_host(&mut ctx, "pgx", &["spark"]);
+        insert_host(&mut ctx, "pgx2", &["spark"]);
+        insert_provider(&mut ctx, "ollama", "ollama", HostLink::Local);
         insert_provider(
             &mut ctx,
-            "llamacpp-spark",
+            "llamacpp-pgx",
             "llama-cpp",
-            HardwareLink::Profile("spark".to_string()),
+            HostLink::Host("pgx".to_string()),
         );
         insert_provider(
             &mut ctx,
-            "openrouter",
-            "openrouter",
-            HardwareLink::Unspecified,
+            "ollama-pgx2",
+            "ollama",
+            HostLink::Host("pgx2".to_string()),
         );
+        insert_provider(&mut ctx, "openrouter", "openrouter", HostLink::Unspecified);
 
         assert_eq!(
             HardwareCommands::providers_on(&ctx, LOCAL_HARDWARE_ID),
@@ -2591,27 +2911,44 @@ mod tests {
         );
         assert_eq!(
             HardwareCommands::providers_on(&ctx, "spark"),
-            vec!["llamacpp-spark"]
+            vec!["llamacpp-pgx", "ollama-pgx2"]
         );
     }
 
     #[test]
-    fn list_and_info_name_the_providers_linked_to_each_profile() {
+    fn devices_summary_counts_a_repeated_profile_and_says_unknown_for_none() {
         let _home = TestConfigHome::new();
         let ui = Arc::new(CaptureUi::default());
         let mut ctx = ctx_with_local(&ui, mac_36());
         ctx.config_mut()
             .insert_hardware(
-                "spark",
-                HardwareConfig::catalog("spark", "dgx-spark", 128.0),
+                "card",
+                HardwareConfig::catalog("card", "nvidia-rtx-4090", 24.0),
             )
             .unwrap();
-        insert_provider(&mut ctx, "ollama", "ollama", HardwareLink::Local);
+        insert_host(&mut ctx, "box", &["card", "card"]);
+        insert_host(&mut ctx, "lab", &[]);
+
+        assert_eq!(
+            HardwareCommands::devices_summary(&ctx, "box"),
+            "2 × card (discrete 24.0 GB)"
+        );
+        assert_eq!(HardwareCommands::devices_summary(&ctx, "lab"), "unknown");
+    }
+
+    #[test]
+    fn list_and_info_name_the_providers_on_hosts_with_each_profile() {
+        let _home = TestConfigHome::new();
+        let ui = Arc::new(CaptureUi::default());
+        let mut ctx = ctx_with_local(&ui, mac_36());
+        with_spark(&mut ctx);
+        insert_host(&mut ctx, "pgx", &["spark"]);
+        insert_provider(&mut ctx, "ollama", "ollama", HostLink::Local);
         insert_provider(
             &mut ctx,
             "llamacpp-spark",
             "llama-cpp",
-            HardwareLink::Profile("spark".to_string()),
+            HostLink::Host("pgx".to_string()),
         );
 
         HardwareCommands::list_table(&ctx, None);
@@ -2619,8 +2956,10 @@ mod tests {
 
         let tables = ui.tables.borrow();
         let rows = &tables[0].2;
-        assert_eq!(rows[0][3], "ollama");
-        assert_eq!(rows[1][3], "llamacpp-spark");
+        assert_eq!(rows[0][3], "local");
+        assert_eq!(rows[0][4], "ollama");
+        assert_eq!(rows[1][3], "pgx");
+        assert_eq!(rows[1][4], "llamacpp-spark");
         let details = ui.details.borrow();
         let providers = details[0]
             .1
@@ -2631,27 +2970,25 @@ mod tests {
     }
 
     #[test]
-    fn removing_a_linked_profile_together_removes_its_providers() {
+    fn removing_a_profile_together_removes_its_hosts_and_their_providers() {
         let _home = TestConfigHome::new();
         let ui = Arc::new(CaptureUi::default());
         let mut ctx = ctx_with_local(&ui, mac_36());
-        ctx.config_mut()
-            .insert_hardware(
-                "spark",
-                HardwareConfig::catalog("spark", "dgx-spark", 128.0),
-            )
-            .unwrap();
+        with_spark(&mut ctx);
+        insert_host(&mut ctx, "pgx", &["spark"]);
         insert_provider(
             &mut ctx,
             "llamacpp-spark",
             "llama-cpp",
-            HardwareLink::Profile("spark".to_string()),
+            HostLink::Host("pgx".to_string()),
         );
-        ui.select_answers.borrow_mut().push_back(0); // Remove together
+        // Remove together, for the profile and then for the host.
+        ui.select_answers.borrow_mut().extend([0, 0]);
 
         HardwareCommands::remove_profile(&mut ctx, "spark", None).unwrap();
 
         assert!(ctx.config().get_hardware("spark").is_none());
+        assert!(ctx.config().get_host("pgx").is_none());
         assert!(ctx.config().get_provider("llamacpp-spark").is_none());
     }
 

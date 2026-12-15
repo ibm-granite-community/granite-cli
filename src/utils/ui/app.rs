@@ -1940,13 +1940,14 @@ impl App {
                 let (title, headers, widths): (&str, Vec<&str>, Vec<Constraint>) = if configured {
                     (
                         " Hardware [configured] ",
-                        vec!["ID", "TYPE", "MEMORY", "PROVIDERS", "NOTES"],
+                        vec!["ID", "TYPE", "MEMORY", "HOSTS", "PROVIDERS", "NOTES"],
                         vec![
+                            Constraint::Percentage(14),
+                            Constraint::Percentage(14),
                             Constraint::Percentage(16),
-                            Constraint::Percentage(18),
-                            Constraint::Percentage(18),
-                            Constraint::Percentage(24),
-                            Constraint::Percentage(24),
+                            Constraint::Percentage(14),
+                            Constraint::Percentage(20),
+                            Constraint::Percentage(22),
                         ],
                     )
                 } else {
@@ -3075,7 +3076,7 @@ mod tests {
                 provider_id: "ollama".to_string(),
                 provider_type: "ollama".to_string(),
                 config: serde_json::json!({}),
-                hardware: Default::default(),
+                host: Default::default(),
             },
         );
         let mut a = App::new(crate::AppContext::new(
@@ -3705,7 +3706,7 @@ mod tests {
         cfg.insert_provider(
             "my-ollama",
             crate::config::ProviderConfig {
-                hardware: Default::default(),
+                host: Default::default(),
                 provider_id: "my-ollama".to_string(),
                 provider_type: "ollama".to_string(),
                 config: serde_json::json!({}),
@@ -6015,7 +6016,7 @@ mod tests {
                 provider_id: "ollama".to_string(),
                 provider_type: "ollama".to_string(),
                 config: serde_json::json!({}),
-                hardware: Default::default(),
+                host: Default::default(),
             },
         );
         App::new(crate::AppContext::new(
@@ -6159,7 +6160,7 @@ mod tests {
 
         let rows = app.hardware_rows();
         assert_eq!(rows[0][0], "local");
-        assert_eq!(rows[0][4], "auto; detected system 64.0 GB (not used)");
+        assert_eq!(rows[0][5], "auto; detected system 64.0 GB (not used)");
     }
 
     #[test]

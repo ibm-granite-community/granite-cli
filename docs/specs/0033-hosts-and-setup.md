@@ -283,6 +283,10 @@ The address is a host name or an IP address, checked as the wizard checks it
 today. A host id follows the hardware profile id rules from spec 0027: it
 starts with a letter or digit and uses only letters, digits, `-`, `_` and
 `.`. `local` is reserved. Two hosts cannot have the same address.
+`localhost` is the address of `local`. Another host can have a loopback
+address such as `127.0.0.1` or `[::1]`, for an SSH tunnel to another machine,
+and `host setup` warns that the address is this machine and that the host
+keeps its own devices, apart from `local`.
 
 ```yaml
 # hosts/lab.yaml: hardware not known yet
@@ -738,14 +742,19 @@ A provider file that still has `hardware:` does not load:
   notes: https://github.com/ibm-granite-community/granite-cli/releases/tag/v0.N
 ```
 
-The script is kept in `scripts/` and linked from the release notes. For each
-hardware profile other than `local` that a provider links to, it writes a
-host with the same id, that profile as its one device, and the address from
-those providers' base URLs, and it rewrites each provider's `hardware:` as
-`host:`. Providers linked to the same hardware profile at different
-addresses get one host per address (`pgx`, `pgx-2`). `local` and
-`unspecified` map to themselves. It prints what it wrote, and changes
-nothing when run a second time.
+The script is kept in `scripts/`, attached to every release so that a user
+without a checkout can download it, and linked from the release notes. The
+error also gives the commands that download and run it on the configuration
+directory. For each hardware profile other than `local` that a provider
+links to, it writes a host with the same id, that profile as its one device,
+and the address from those providers' base URLs, and it rewrites each
+provider's `hardware:` as `host:`. Providers linked to the same hardware
+profile at different addresses get one host per address (`pgx`, `pgx-2`).
+`local` and `unspecified` map to themselves, and so does a provider whose
+base URL is on this machine (`localhost`, `127.x.x.x`, `[::1]`) or that has
+none: its profile is kept but no longer linked. A provider whose base URL
+cannot be read is left as it is and reported. It prints what it wrote, and
+changes nothing when run a second time.
 
 ### Data model
 
@@ -851,6 +860,10 @@ and provider servers are fakes on the loopback address.
   Configured providers and providers added at another address need no
   setting: the test writes the fake server's URL in the configuration or
   types it as the answer.
+  The environment variable `GRANITE_CLI_TEST_DEFAULT_BASE_URL` replaces the
+  default URLs of every type in the binary, so a hermetic test can run
+  `setup --auto` without reaching a server on the machine or a hosted
+  service.
 - **Two hosts in one test** are `localhost` and `127.0.0.1`: two addresses,
   which the wizard keeps apart, that both reach the test's fake servers. No
   test needs a second machine or a network.
@@ -1075,7 +1088,7 @@ listing the four scripts as skipped with their sub-task.
 - `src/commands/setup.rs` (the Ollama server in the setup tests)
 - [Test Strategy](#test-strategy)
 
-**Status** — `[ ]` not started
+**Status** — `[x]` done
 
 ---
 
@@ -1120,7 +1133,7 @@ nothing on a second run. The script's test runs it on a fixture directory.
 - `src/context.rs` (`hardware_profile`, `ensure_local_hardware`)
 - `docs/data-model.md`
 
-**Status** — `[ ]` not started
+**Status** — `[x]` done
 
 ---
 
@@ -1157,7 +1170,7 @@ PROVIDERS column through hosts.
   `setup`)
 - `src/commands/hardware.rs`, `src/commands/model.rs` (`recommend`)
 
-**Status** — `[ ]` not started
+**Status** — `[x]` done
 
 ---
 
@@ -1199,7 +1212,7 @@ through findings, not through the machine the tests run on.
 - `src/providers/base.rs` (provider metadata, `can_run_model`)
 - `src/commands/hardware.rs` (`local_for_fit`)
 
-**Status** — `[ ]` not started
+**Status** — `[x]` done
 
 ---
 
@@ -1242,7 +1255,7 @@ host; and the acceptance tests `edit_shared_profile_new_profile_for_one_host`,
 - `src/main.rs` (`Commands`)
 - `src/commands/shared/remediation.rs`
 
-**Status** — `[ ]` not started
+**Status** — `[x]` done
 
 ---
 
@@ -1306,7 +1319,7 @@ link.
 - The "Configure a different …" items call the `setup` commands, which save
   at once.
 
-**Status** — `[ ]` not started
+**Status** — `[x]` done
 
 ---
 
@@ -1355,4 +1368,4 @@ skip line and passes. With this sub-task, the
 - Review of #267, 2026-11-18: llama-server on port 9797 not found, launchers
   configured with no capability.
 
-**Status** — `[ ]` not started
+**Status** — `[x]` done
