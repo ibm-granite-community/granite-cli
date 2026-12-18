@@ -19,7 +19,17 @@ on:
     inputs:
       request_delay:
         description: Seconds to wait between HuggingFace API requests
-        default: "1"
+        default: "2"
+        required: false
+        type: string
+      max_retries:
+        description: Max retries on 429/5xx from HuggingFace
+        default: "5"
+        required: false
+        type: string
+      backoff_factor:
+        description: Exponential backoff multiplier
+        default: "2"
         required: false
         type: string
 
@@ -33,7 +43,7 @@ jobs:
   update:
     name: Regenerate resources/models.yaml
     runs-on: ubuntu-latest
-    timeout-minutes: 45
+    timeout-minutes: 60
     permissions:
       contents: read
     steps:
@@ -54,7 +64,9 @@ jobs:
       - name: Update models
         env:
           HF_TOKEN: ${{ secrets.HF_TOKEN }}
-          REQUEST_DELAY: ${{ inputs.request_delay || '1' }}
+          REQUEST_DELAY: ${{ inputs.request_delay || '2' }}
+          HF_MAX_RETRIES: ${{ inputs.max_retries || '5' }}
+          HF_BACKOFF_FACTOR: ${{ inputs.backoff_factor || '2' }}
         run: |
           # An unset secret arrives as an empty string, and hf-curl.sh treats a
           # set-but-empty HF_TOKEN as a bearer token, which HuggingFace rejects
@@ -64,7 +76,10 @@ jobs:
             unset HF_TOKEN
           fi
           export HF_REQUEST_DELAY="$REQUEST_DELAY"
+          export HF_MAX_RETRIES="$HF_MAX_RETRIES"
+          export HF_BACKOFF_FACTOR="$HF_BACKOFF_FACTOR"
           .agents/skills/update-models/run-update.sh
+          echo "Update models step completed successfully" >&2
 
       # -I ignores a hunk whose changed lines all match "# Generated: ...", so
       # a run that only refreshed the timestamp leaves git diff empty.
