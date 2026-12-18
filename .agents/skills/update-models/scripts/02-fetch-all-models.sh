@@ -23,7 +23,7 @@ fetch_window_from_python_config() {
     local repo="$1"
     local original_config="$2"
     local py_module
-    py_module=$(echo "$original_config" | jq -r '.auto_map.AutoConfig // empty' | cut -d. -f1)
+    py_module=$(jq -r '.auto_map.AutoConfig // empty' <<< "$original_config" | cut -d. -f1)
     if [ -z "$py_module" ] || [ "$py_module" = "null" ]; then
         return 1
     fi
@@ -36,12 +36,12 @@ fetch_window_from_python_config() {
     # Look for assignments/defaults like `local_attention = 128` or
     # `local_attention: int = 128` (ModernBert default). Use the first hit.
     local fallback=""
-    fallback=$(echo "$py_content" | grep -E 'local_attention' | grep -oE '[0-9]{2,5}' | head -n1 || true)
+    fallback=$(grep -E 'local_attention' <<< "$py_content" | grep -oE '[0-9]{2,5}' | head -n1 || true)
     if [ -n "$fallback" ]; then
         echo "$fallback"
         return 0
     fi
-    fallback=$(echo "$py_content" | grep -E 'sliding_window|window_size' | grep -oE '[0-9]{2,5}' | head -n1 || true)
+    fallback=$(grep -E 'sliding_window|window_size' <<< "$py_content" | grep -oE '[0-9]{2,5}' | head -n1 || true)
     if [ -n "$fallback" ]; then
         echo "$fallback"
         return 0
@@ -76,25 +76,25 @@ extract_architecture() {
     # text_config instead of the top level. Fall back to it whenever it's
     # present so VLMs get a real (non-degenerate) architecture too.
     local config
-    config=$(echo "$config" | jq -c 'if .text_config then .text_config else . end')
+    config=$(jq -c 'if .text_config then .text_config else . end' <<< "$config")
 
     local num_hidden_layers hidden_size num_attention_heads num_key_value_heads head_dim
-    num_hidden_layers=$(echo "$config" | jq -r '.num_hidden_layers // 0')
-    hidden_size=$(echo "$config" | jq -r '.hidden_size // 0')
-    num_attention_heads=$(echo "$config" | jq -r '.num_attention_heads // 0')
-    num_key_value_heads=$(echo "$config" | jq -r '.num_key_value_heads // .num_attention_heads // 0')
-    head_dim=$(echo "$config" | jq -r '
+    num_hidden_layers=$(jq -r '.num_hidden_layers // 0' <<< "$config")
+    hidden_size=$(jq -r '.hidden_size // 0' <<< "$config")
+    num_attention_heads=$(jq -r '.num_attention_heads // 0' <<< "$config")
+    num_key_value_heads=$(jq -r '.num_key_value_heads // .num_attention_heads // 0' <<< "$config")
+    head_dim=$(jq -r '
         if .head_dim then .head_dim
         elif (.num_attention_heads // 0) > 0 then ((.hidden_size / .num_attention_heads) | floor)
         else 0
-        end')
+        end' <<< "$config")
 
     # Mamba d_inner: prefer n_heads*d_head, fall back to expand*hidden_size,
     # and warn (not fail) if both are present but disagree.
     local mamba_n_heads mamba_d_head mamba_expand
-    mamba_n_heads=$(echo "$config" | jq -r '.mamba_n_heads // empty')
-    mamba_d_head=$(echo "$config" | jq -r '.mamba_d_head // empty')
-    mamba_expand=$(echo "$config" | jq -r '.mamba_expand // empty')
+    mamba_n_heads=$(jq -r '.mamba_n_heads // empty' <<< "$config")
+    mamba_d_head=$(jq -r '.mamba_d_head // empty' <<< "$config")
+    mamba_expand=$(jq -r '.mamba_expand // empty' <<< "$config")
 
     local d_inner_from_heads="" d_inner_from_expand="" d_inner=""
     if [ -n "$mamba_n_heads" ] && [ -n "$mamba_d_head" ]; then
@@ -113,12 +113,12 @@ extract_architecture() {
     fi
 
     local mamba_d_conv mamba_d_state mamba_n_groups sliding_window
-    mamba_d_conv=$(echo "$config" | jq -r '.mamba_d_conv // empty')
-    mamba_d_state=$(echo "$config" | jq -r '.mamba_d_state // empty')
-    mamba_n_groups=$(echo "$config" | jq -r '.mamba_n_groups // empty')
+    mamba_d_conv=$(jq -r '.mamba_d_conv // empty' <<< "$config")
+    mamba_d_state=$(jq -r '.mamba_d_state // empty' <<< "$config")
+    mamba_n_groups=$(jq -r '.mamba_n_groups // empty' <<< "$config")
     local layer_types_raw global_attn_every_n_layers
-    layer_types_raw=$(echo "$config" | jq -c '.layer_types // null')
-    global_attn_every_n_layers=$(echo "$config" | jq -r '.global_attn_every_n_layers // empty')
+    layer_types_raw=$(jq -c '.layer_types // null' <<< "$config")
+    global_attn_every_n_layers=$(jq -r '.global_attn_every_n_layers // empty' <<< "$config")
     # Sliding-window size is named differently across families: ModernBert
     # (and ModernVBert/VLoOM derivatives like granite-embedding-748m-vision-r2)
     # store it as `local_attention` with the full window, while Mistral-like
@@ -126,14 +126,14 @@ extract_architecture() {
     # `window_size`/`attention_window_size`. Try the known keys in order so
     # models that only set one of them (or that rely on the in-repo
     # `configuration_*.py` default) still emit a valid `architecture.window`.
-    sliding_window=$(echo "$config" | jq -r '
+    sliding_window=$(jq -r '
         .sliding_window
         // .local_attention
         // .window_size
         // .attention_window_size
         // .sliding_window_size
         // .local_window_size
-        // empty')
+        // empty' <<< "$config")
     # If config.json carries no window field at all, fall back to the
     # in-repo modeling code (e.g. ModernVBertGraniteNaflexQformerConfig
     # defaulting to local_attention=128). This handles checkpoints like
@@ -143,10 +143,10 @@ extract_architecture() {
         if fallback=$(fetch_window_from_python_config "$repo" "$original_config"); then
             sliding_window="$fallback"
             echo "  WARNING: $repo: no window in config.json; using fallback from in-repo configuration_*.py window=${sliding_window}" >&2
-        elif [ -n "$global_attn_every_n_layers" ] || echo "$config" | jq -e 'has("local_attention")' >/dev/null 2>&1; then
+        elif [ -n "$global_attn_every_n_layers" ] || jq -e 'has("local_attention")' <<< "$config" >/dev/null 2>&1; then
             # Generic ModernBert fallback — transformers' ModernBertConfig
             # defaults to local_attention=128 when not overridden.
-            if [ "$layer_types_raw" != "null" ] && echo "$layer_types_raw" | grep -q "sliding_attention"; then
+            if [ "$layer_types_raw" != "null" ] && grep -q "sliding_attention" <<< "$layer_types_raw"; then
                 sliding_window=128
                 echo "  WARNING: $repo: sliding_attention without window; falling back to ModernBert default local_attention=128" >&2
             elif [ "$layer_types_raw" = "null" ] && [ -n "$global_attn_every_n_layers" ]; then
@@ -166,12 +166,12 @@ extract_architecture() {
             # `local_attention`/`global_attn_every_n_layers` still get a
             # faithful `full_attention`+`sliding_attention` split instead of
             # being collapsed to all-`full_attention`.
-            layer_types_json=$(echo "$config" | jq -c --argjson n "$global_attn_every_n_layers" --argjson total "$num_hidden_layers" '
+            layer_types_json=$(jq -c --argjson n "$global_attn_every_n_layers" --argjson total "$num_hidden_layers" '
                 [range($total) | if (. % $n) == 0 then "full_attention" else "sliding_attention" end]
                 | group_by(.)
                 | map({kind: .[0], count: length})
-            ')
-            layer_types_json=$(echo "$layer_types_json" | jq -c \
+            ' <<< "$config")
+            layer_types_json=$(jq -c \
                 --argjson window "${sliding_window:-null}" \
                 --argjson d_conv "${mamba_d_conv:-null}" \
                 --argjson d_state "${mamba_d_state:-null}" \
@@ -182,12 +182,12 @@ extract_architecture() {
                     elif .kind == "recurrent" then . + {mamba: {d_conv: $d_conv, d_state: $d_state, d_inner: $d_inner, n_groups: $n_groups}}
                     else .
                     end
-                )')
+                )' <<< "$layer_types_json")
         else
             layer_types_json=$(jq -n --argjson count "$num_hidden_layers" '[{kind: "full_attention", count: $count}]')
         fi
     else
-        layer_types_json=$(echo "$layer_types_raw" | jq -c '
+        layer_types_json=$(jq -c '
             map(
                 if . == "mamba" then "recurrent"
                 elif . == "sliding_attention" then "sliding_attention"
@@ -196,8 +196,8 @@ extract_architecture() {
             )
             | group_by(.)
             | map({kind: .[0], count: length})
-        ')
-        layer_types_json=$(echo "$layer_types_json" | jq -c \
+        ' <<< "$layer_types_raw")
+        layer_types_json=$(jq -c \
             --argjson window "${sliding_window:-null}" \
             --argjson d_conv "${mamba_d_conv:-null}" \
             --argjson d_state "${mamba_d_state:-null}" \
@@ -208,7 +208,7 @@ extract_architecture() {
                 elif .kind == "recurrent" then . + {mamba: {d_conv: $d_conv, d_state: $d_state, d_inner: $d_inner, n_groups: $n_groups}}
                 else .
                 end
-            )')
+            )' <<< "$layer_types_json")
     fi
 
     jq -n \
@@ -235,15 +235,15 @@ detect_chat_template_signals() {
     local template="$1"
 
     local supports_tool_calling=false
-    if echo "$template" | grep -qE '\{%-?\s*(if|elif)\s+tools\b'; then
+    if grep -qE '\{%-?\s*(if|elif)\s+tools\b' <<< "$template"; then
         supports_tool_calling=true
     fi
 
     local supports_thinking=false
-    if echo "$template" | grep -qE '\{%-?\s*(if|elif)\s+thinking\b' \
-        || echo "$template" | grep -q 'enable_thinking' \
-        || echo "$template" | grep -q 'reasoning_content' \
-        || echo "$template" | grep -qF '<think>'; then
+    if grep -qE '\{%-?\s*(if|elif)\s+thinking\b' <<< "$template" \
+        || grep -q 'enable_thinking' <<< "$template" \
+        || grep -q 'reasoning_content' <<< "$template" \
+        || grep -qF '<think>' <<< "$template"; then
         supports_thinking=true
     fi
 
@@ -260,7 +260,7 @@ detect_reasoning_efforts() {
     local efforts=()
     local effort
     for effort in none minimal low medium high xhigh; do
-        if echo "$template" | grep -qE "reasoning_effort[^%}]*[\"']${effort}[\"']"; then
+        if grep -qE "reasoning_effort[^%}]*[\"']${effort}[\"']" <<< "$template"; then
             efforts+=("$effort")
         fi
     done
@@ -282,7 +282,7 @@ is_derived_model() {
     local tags
     tags=$("$SCRIPT_DIR/utils/hf-curl.sh" "${HF_API}/models/${repo}" 2>/dev/null \
         | jq -c '.tags // []' 2>/dev/null || echo "[]")
-    if echo "$tags" | jq -e 'any(.[]; startswith("base_model:quantized:"))' >/dev/null 2>&1; then
+    if jq -e 'any(.[]; startswith("base_model:quantized:"))' <<< "$tags" >/dev/null 2>&1; then
         return 0
     fi
     local lower
@@ -332,14 +332,14 @@ fetch_model_metadata() {
     local architecture="null"
 
     if [ "$config" != "{}" ]; then
-        context_length=$(echo "$config" | jq -r '.max_position_embeddings // .n_positions // 8192')
-        native_dtype=$(echo "$config" | jq -r '.torch_dtype // .dtype // "unknown"')
+        context_length=$(jq -r '.max_position_embeddings // .n_positions // 8192' <<< "$config")
+        native_dtype=$(jq -r '.torch_dtype // .dtype // "unknown"' <<< "$config")
         architecture=$(extract_architecture "$repo" "$config")
     fi
 
     # Get the model metadata to fetch the size
     md_url="https://huggingface.co/api/models/${repo}"
-    md_size=$($SCRIPT_DIR/utils/hf-curl.sh "$md_url" | jq .safetensors.total)
+    md_size=$($SCRIPT_DIR/utils/hf-curl.sh "$md_url" 2>/dev/null | jq -r '.safetensors.total // empty' 2>/dev/null || echo "")
     if [ "$md_size" != "null" ]; then
         size=$md_size
     fi
@@ -347,13 +347,13 @@ fetch_model_metadata() {
     # Get the model description from the README if available
     readme_url="https://huggingface.co/$repo/raw/main/README.md"
     readme=$($SCRIPT_DIR/utils/hf-curl.sh $readme_url)
-    description=$(echo -e "$readme" | awk '/\*\*Model Summary:\*\*/ {found=1; sub(/.*\*\*Model Summary:\*\*[[:space:]]*/, ""); if ($0 != "") {seen=1; print}; next} /## Model Summary/ {found=1; next} found && seen && /^$/ {exit} found && /^$/ {next} found && NF > 0 {seen=1; print}')
+    description=$(awk '/\*\*Model Summary:\*\*/ {found=1; sub(/.*\*\*Model Summary:\*\*[[:space:]]*/, ""); if ($0 != "") {seen=1; print}; next} /## Model Summary/ {found=1; next} found && seen && /^$/ {exit} found && /^$/ {next} found && NF > 0 {seen=1; print}' <<< "$readme" || true)
 
     # Detect ToolCalling/Thinking support from the model's chat template
     chat_template=$("${SCRIPT_DIR}/utils/fetch-chat-template.sh" "$repo")
     capabilities=$(detect_chat_template_signals "$chat_template")
-    supports_tool_calling=$(echo "$capabilities" | jq -r '.supports_tool_calling')
-    supports_thinking=$(echo "$capabilities" | jq -r '.supports_thinking')
+    supports_tool_calling=$(jq -r '.supports_tool_calling' <<< "$capabilities")
+    supports_thinking=$(jq -r '.supports_thinking' <<< "$capabilities")
     supported_reasoning_efforts=$(detect_reasoning_efforts "$chat_template")
 
     # Infer model type from family
