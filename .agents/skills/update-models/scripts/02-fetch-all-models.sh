@@ -339,8 +339,8 @@ fetch_model_metadata() {
 
     # Get the model metadata to fetch the size
     md_url="https://huggingface.co/api/models/${repo}"
-    md_size=$($SCRIPT_DIR/utils/hf-curl.sh "$md_url" 2>/dev/null | jq -r '.safetensors.total // empty' 2>/dev/null || echo "")
-    if [ "$md_size" != "null" ]; then
+    md_size=$($SCRIPT_DIR/utils/hf-curl.sh "$md_url" 2>/dev/null | jq '.safetensors.total' 2>/dev/null || echo "null")
+    if [ "$md_size" != "null" ] && [ -n "$md_size" ]; then
         size=$md_size
     fi
 
