@@ -32,6 +32,12 @@ while [[ $# -gt 0 ]]; do
     esac
 done
 
+# Backoff/rate-limit tuning (CI runs slowly with retries; local runs stay fast).
+# These are read by scripts/utils/hf-curl.sh on every request.
+export HF_REQUEST_DELAY="${HF_REQUEST_DELAY:-${REQUEST_DELAY:-1}}"
+export HF_MAX_RETRIES="${HF_MAX_RETRIES:-5}"
+export HF_BACKOFF_FACTOR="${HF_BACKOFF_FACTOR:-2}"
+
 # Create data directory
 mkdir -p "${DATA_DIR}"
 

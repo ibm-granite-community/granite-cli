@@ -18,8 +18,15 @@ EXCLUDED_PATTERNS=(
     "Granite 2.0 Code Models (deprecated)"
 )
 
-# Fetch collections
-collections_json=$(${SCRIPT_DIR}/utils/hf-curl.sh "${HF_API}")
+# Fetch collections with retry/backoff via hf-curl.sh; surface failures
+collections_json=$(${SCRIPT_DIR}/utils/hf-curl.sh "${HF_API}") || {
+    echo "ERROR: Failed to fetch collections from ${HF_API}" >&2
+    exit 1
+}
+if ! echo "$collections_json" | jq -e 'type == "array"' >/dev/null 2>&1; then
+    echo "ERROR: Unexpected collections response (not an array): $(echo "$collections_json" | head -c 1000)" >&2
+    exit 1
+fi
 
 echo "["
 first=true

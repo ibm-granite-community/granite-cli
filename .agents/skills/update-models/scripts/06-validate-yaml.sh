@@ -18,9 +18,9 @@ warnings=0
 echo "Validating: $YAML_FILE"
 echo "========================"
 
-# Check for duplicate IDs
+# Check for duplicate IDs (|| true needed: grep exits 1 when no matches, and pipefail would abort)
 echo "Checking for duplicate IDs..."
-duplicates=$(grep "^- id:" "$YAML_FILE" | sort | uniq -d)
+duplicates=$(grep "^- id:" "$YAML_FILE" | sort | uniq -d || true)
 if [ -n "$duplicates" ]; then
     echo "ERROR: Duplicate IDs found:"
     echo "$duplicates"
@@ -33,12 +33,23 @@ fi
 echo "Checking required fields..."
 required_fields=("id" "family" "version" "size" "context_length" "model_type" "huggingface_repo" "native_dtype" "architecture")
 
-model_count=$(grep -c "^- id:" "$YAML_FILE" || echo "0")
+model_count=$(grep -c "^- id:" "$YAML_FILE" 2>/dev/null || true)
+# grep -c prints count even on exit 1; || true prevents pipefail abort; default to 0 if empty
+if [ -z "$model_count" ]; then
+    model_count=0
+fi
+if [ "$model_count" -eq 0 ]; then
+    echo "ERROR: No models found in $YAML_FILE (empty catalog)" >&2
+    errors=$((errors+1))
+fi
 
 field_errors=0
 for field in "${required_fields[@]}"; do
     # Count occurrences of each field (with proper indentation)
-    field_count=$(grep -c "^[- ] ${field}:" "$YAML_FILE" || echo "0")
+    field_count=$(grep -c "^[- ] ${field}:" "$YAML_FILE" 2>/dev/null || true)
+    if [ -z "$field_count" ]; then
+        field_count=0
+    fi
 
     if [ "$model_count" -ne "$field_count" ]; then
         echo "ERROR: Field '${field}' count mismatch (expected: ${model_count}, found: ${field_count})"
@@ -60,7 +71,11 @@ import sys
 import yaml
 
 with open(sys.argv[1]) as f:
-    models = yaml.safe_load(f)
+    models = yaml.safe_load(f) or []
+
+if not isinstance(models, list):
+    print(f"invalid YAML: expected list, got {type(models).__name__}")
+    sys.exit(0)
 
 for m in models:
     mid = m.get("id", "<unknown>")

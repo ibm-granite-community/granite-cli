@@ -426,9 +426,18 @@ jq -c 'sort_by(.name != "Granite Switch") | .[]' "$COLLECTIONS_FILE" | while rea
 
     # Fetch models in collection. Keep each item's `private` flag alongside
     # its id so private repos (visible here only because HF_TOKEN has org
-    # access) can be skipped below by default.
+    # access) can be skipped below by default. hf-curl.sh retries on 429/5xx
+    # and surfaces HTTP errors; we validate the payload before iterating.
     collection_api="${HF_API}/collections/${slug}"
-    models=$($SCRIPT_DIR/utils/hf-curl.sh "$collection_api" 2>/dev/null | jq -c '.items[] | select(.type == "model") | {id, private: (.private // false)}' || echo "")
+    collection_resp=$(${SCRIPT_DIR}/utils/hf-curl.sh "$collection_api" 2>/dev/null) || {
+        echo "ERROR: Failed to fetch collection $slug ($collection_api)" >&2
+        exit 1
+    }
+    if ! echo "$collection_resp" | jq -e 'has("items")' >/dev/null 2>&1; then
+        echo "ERROR: Unexpected response for $collection_api (no items field): $(echo "$collection_resp" | head -c 1000)" >&2
+        exit 1
+    fi
+    models=$(echo "$collection_resp" | jq -c '.items // [] | .[] | select(.type == "model") | {id, private: (.private // false)}' 2>/dev/null || true)
 
     # Process each model
     while IFS= read -r item; do
